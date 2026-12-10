@@ -53,6 +53,7 @@ typedef struct
 	uint32_t height;
 	uint32_t fps;
 	uint32_t bitrate_kbps;
+	uint32_t ps5; /* 1 = PS5, 0 = PS4 */
 } lb_connect;
 
 typedef struct lb_session lb_session;
@@ -62,7 +63,7 @@ const char *lb_error_string(int code);
 const char *lb_quit_reason_string(int reason);
 
 /* Blocking. 0 = paired, 1 = refused (wrong PIN / account), 2 = canceled, <0 = could not start. */
-int lb_regist(const char *host, const uint8_t account_id[8], uint32_t pin,
+int lb_regist(const char *host, const uint8_t account_id[8], uint32_t pin, int ps5,
 		lb_log_cb log_cb, void *log_user, lb_registered *out);
 
 lb_session *lb_session_start(const lb_connect *c, const lb_callbacks *cb, int *err_out);

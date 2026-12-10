@@ -64,6 +64,115 @@ impl Quality {
     }
 }
 
+/// Where a stream can go. All of them take RTMP(S) with a stream key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Platform {
+    Facebook,
+    Twitch,
+    YouTube,
+    Kick,
+    Custom,
+}
+
+impl Platform {
+    pub const ALL: [Platform; 5] = [Platform::Facebook, Platform::Twitch, Platform::YouTube, Platform::Kick, Platform::Custom];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Platform::Facebook => "Facebook Live",
+            Platform::Twitch => "Twitch",
+            Platform::YouTube => "YouTube Live",
+            Platform::Kick => "Kick",
+            Platform::Custom => "Custom RTMP",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Platform::Facebook => "Facebook",
+            Platform::Twitch => "Twitch",
+            Platform::YouTube => "YouTube",
+            Platform::Kick => "Kick",
+            Platform::Custom => "Custom",
+        }
+    }
+
+    /// The ingest server, for platforms where it is always the same
+    /// (Twitch's is its "Default" entry from ingest.twitch.tv/ingests).
+    pub fn fixed_server(self) -> Option<&'static str> {
+        match self {
+            Platform::Facebook => Some("rtmps://live-api-s.facebook.com:443/rtmp/"),
+            Platform::Twitch => Some("rtmps://ingest.global-contribute.live-video.net/app/"),
+            Platform::YouTube => Some("rtmps://a.rtmps.youtube.com/live2/"),
+            Platform::Kick | Platform::Custom => None,
+        }
+    }
+
+    pub fn key_help(self) -> &'static str {
+        match self {
+            Platform::Facebook => "Facebook → Live Producer → Streaming software",
+            Platform::Twitch => "Twitch Creator Dashboard → Settings → Stream → Primary Stream key",
+            Platform::YouTube => "YouTube Studio → Create → Go live → Stream key",
+            Platform::Kick => "Kick Dashboard → Settings → Stream URL & Key",
+            Platform::Custom => "Your server's RTMP address and key (Restream, your own server…)",
+        }
+    }
+
+    /// The platform's own upload limit, if lower than ours.
+    pub fn max_kbps(self) -> Option<u32> {
+        match self {
+            Platform::Twitch => Some(6_000), // Twitch's recommended maximum
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Destination {
+    pub platform: Platform,
+    pub enabled: bool,
+    pub key: String,
+    /// Server address for Kick and custom RTMP (the others have a fixed one).
+    pub server: String,
+}
+
+impl Default for Destination {
+    fn default() -> Self {
+        Destination { platform: Platform::Custom, enabled: false, key: String::new(), server: String::new() }
+    }
+}
+
+impl Destination {
+    /// The full RTMP(S) URL, or None while it isn't set up.
+    pub fn url(&self) -> Option<String> {
+        let key = self.key.trim();
+        let server = match self.platform.fixed_server() {
+            Some(s) => s.to_string(),
+            None => self.server.trim().to_string(),
+        };
+        if !(server.starts_with("rtmp://") || server.starts_with("rtmps://")) {
+            return None;
+        }
+        if key.is_empty() {
+            // A custom server may take the key inside the address already.
+            return (self.platform == Platform::Custom).then_some(server);
+        }
+        Some(format!("{}/{key}", server.trim_end_matches('/')))
+    }
+
+    pub fn ready(&self) -> bool {
+        self.url().is_some()
+    }
+
+    /// What we send to this platform: our quality's bitrate, capped at the
+    /// platform's own limit.
+    pub fn kbps(&self, q: Quality) -> u32 {
+        let ours = q.upload_bitrate_kbps();
+        self.platform.max_kbps().map_or(ours, |m| ours.min(m))
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SavedPairing {
     pub regist_key: String,
@@ -71,14 +180,85 @@ pub struct SavedPairing {
     pub nickname: String,
 }
 
+/// A PS5 paired with ConsoleCast.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Console {
+    /// The name the user gave it; empty = the PS5's own name.
+    pub name: String,
+    /// The PS5's own name (Settings → System → System Information).
+    pub nickname: String,
+    pub ip: String,
+    /// The PS5's network id from discovery; finds it again if its IP changes.
+    pub host_id: String,
+    pub regist_key: String,
+    pub rp_key: String,
+    /// Unix seconds of the last connection (0 = never).
+    pub last_used: u64,
+    /// A PS4 rather than a PS5 (older settings files have only PS5s).
+    pub ps4: bool,
+}
+
+impl Console {
+    /// "PS5" or "PS4".
+    pub fn model(&self) -> &'static str {
+        if self.ps4 { "PS4" } else { "PS5" }
+    }
+
+    pub fn label(&self) -> &str {
+        if !self.name.trim().is_empty() {
+            self.name.trim()
+        } else if !self.nickname.is_empty() {
+            &self.nickname
+        } else {
+            &self.ip
+        }
+    }
+
+    pub fn pairing(&self) -> Option<Pairing> {
+        let rk = B64.decode(&self.regist_key).ok()?;
+        let mk = B64.decode(&self.rp_key).ok()?;
+        Some(Pairing { regist_key: rk.try_into().ok()?, rp_key: mk.try_into().ok()?, nickname: self.nickname.clone(), ps5: !self.ps4 })
+    }
+
+    /// The number a WAKEUP packet carries: the regist key's leading hex
+    /// characters, read as a hex number (what chiaki-ng sends).
+    pub fn wake_credential(&self) -> Option<u64> {
+        let rk = B64.decode(&self.regist_key).ok()?;
+        let hex: String = rk.iter().take_while(|b| **b != 0).map(|b| *b as char).collect();
+        if hex.is_empty() || hex.len() > 8 {
+            return None;
+        }
+        u64::from_str_radix(&hex, 16).ok()
+    }
+
+    /// Whether a discovery answer is this console.
+    pub fn is(&self, host_id: &str, host_name: &str, ip: &str) -> bool {
+        if !self.host_id.is_empty() && !host_id.is_empty() {
+            return self.host_id.eq_ignore_ascii_case(host_id);
+        }
+        (!self.nickname.is_empty() && self.nickname == host_name) || self.ip == ip
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// The IP typed on the pairing screen (each console keeps its own).
     pub ps5_ip: String,
     /// Base64 of the 8-byte PSN account id (same format chiaki-ng uses).
     pub psn_account_id: String,
+    /// Old single pairing; moved into `consoles` on load.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pairing: Option<SavedPairing>,
+    pub consoles: Vec<Console>,
+    /// Index into `consoles` of the PS5 to stream from.
+    pub selected: usize,
+    /// Old single Facebook key; moved into `destinations` on load.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub stream_key: String,
+    /// One entry per platform, in `Platform::ALL` order.
+    pub destinations: Vec<Destination>,
     pub quality: Quality,
     /// Optional full path to ffmpeg.exe; empty = next to the app, then PATH.
     pub ffmpeg_path: String,
@@ -111,8 +291,84 @@ impl Config {
         std::fs::read_to_string(Self::path())
             .ok()
             // Tolerate a UTF-8 BOM (Notepad / PowerShell add one when hand-editing).
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+            .and_then(|s| serde_json::from_str::<Config>(s.trim_start_matches('\u{feff}')).ok())
             .unwrap_or_default()
+            .normalized()
+    }
+
+    /// One destination per platform, in a fixed order; the old single
+    /// Facebook stream key becomes the (enabled) Facebook destination.
+    pub fn normalized(mut self) -> Config {
+        let mut list = Vec::new();
+        for p in Platform::ALL {
+            let d = self.destinations.iter().find(|d| d.platform == p).cloned();
+            list.push(d.unwrap_or(Destination { platform: p, ..Default::default() }));
+        }
+        if !self.stream_key.trim().is_empty() && list[0].key.trim().is_empty() {
+            list[0].key = std::mem::take(&mut self.stream_key);
+            list[0].enabled = true;
+        }
+        self.stream_key.clear();
+        self.destinations = list;
+        if let Some(p) = self.pairing.take() {
+            if self.consoles.is_empty() {
+                self.consoles.push(Console {
+                    nickname: p.nickname,
+                    ip: self.ps5_ip.trim().to_string(),
+                    regist_key: p.regist_key,
+                    rp_key: p.rp_key,
+                    ..Default::default()
+                });
+            }
+        }
+        if self.selected >= self.consoles.len() {
+            self.selected = 0;
+        }
+        self
+    }
+
+    pub fn console(&self) -> Option<&Console> {
+        self.consoles.get(self.selected)
+    }
+
+    /// The selected PS5's IP address.
+    pub fn host(&self) -> String {
+        self.console().map(|c| c.ip.clone()).unwrap_or_default()
+    }
+
+    /// Saves a new pairing. Pairing a PS5 that is already in the list again
+    /// (same name or IP) replaces its keys instead of adding a second entry.
+    /// The console becomes the selected one.
+    pub fn add_console(&mut self, p: &Pairing, ip: &str) {
+        let ip = ip.trim().to_string();
+        let i = match self.consoles.iter().position(|c| c.nickname == p.nickname || c.ip == ip) {
+            Some(i) => i,
+            None => {
+                self.consoles.push(Console::default());
+                self.consoles.len() - 1
+            }
+        };
+        let c = &mut self.consoles[i];
+        c.nickname = p.nickname.clone();
+        c.ip = ip;
+        c.regist_key = B64.encode(p.regist_key);
+        c.rp_key = B64.encode(p.rp_key);
+        c.ps4 = !p.ps5;
+        self.selected = i;
+    }
+
+    pub fn remove_console(&mut self, i: usize) {
+        if i < self.consoles.len() {
+            self.consoles.remove(i);
+            if self.selected > i || self.selected >= self.consoles.len() {
+                self.selected = self.selected.saturating_sub(1);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn destination(&self, p: Platform) -> &Destination {
+        self.destinations.iter().find(|d| d.platform == p).expect("normalized config")
     }
 
     /// Writes to a temp file first so a crash never leaves half a config.
@@ -131,23 +387,72 @@ impl Config {
         decode_account_id(&self.psn_account_id)
     }
 
+    /// The selected console's pairing.
     pub fn pairing(&self) -> Option<Pairing> {
-        let p = self.pairing.as_ref()?;
-        let rk = B64.decode(&p.regist_key).ok()?;
-        let mk = B64.decode(&p.rp_key).ok()?;
-        Some(Pairing {
-            regist_key: rk.try_into().ok()?,
-            rp_key: mk.try_into().ok()?,
-            nickname: p.nickname.clone(),
-        })
+        self.console()?.pairing()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_facebook_key_becomes_a_destination() {
+        let old: Config = serde_json::from_str(r#"{"ps5_ip":"1.2.3.4","stream_key":"FB-abc"}"#).unwrap();
+        let c = old.normalized();
+        assert_eq!(c.destinations.len(), Platform::ALL.len());
+        let fb = c.destination(Platform::Facebook);
+        assert!(fb.enabled);
+        assert_eq!(fb.url().unwrap(), "rtmps://live-api-s.facebook.com:443/rtmp/FB-abc");
+        assert!(c.stream_key.is_empty());
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("\"stream_key\""), "old field isn't written back");
     }
 
-    pub fn set_pairing(&mut self, p: &Pairing) {
-        self.pairing = Some(SavedPairing {
-            regist_key: B64.encode(p.regist_key),
-            rp_key: B64.encode(p.rp_key),
-            nickname: p.nickname.clone(),
-        });
+    #[test]
+    fn old_pairing_becomes_a_console_and_pairing_again_replaces_it() {
+        let rk = B64.encode(*b"1a2b3c4d\0\0\0\0\0\0\0\0");
+        let mk = B64.encode([7u8; 16]);
+        let json = format!(r#"{{"ps5_ip":"192.168.1.20","pairing":{{"regist_key":"{rk}","rp_key":"{mk}","nickname":"PS5-123"}}}}"#);
+        let mut c = serde_json::from_str::<Config>(&json).unwrap().normalized();
+        assert_eq!(c.consoles.len(), 1);
+        assert!(c.pairing.is_none());
+        assert_eq!(c.host(), "192.168.1.20");
+        assert_eq!(c.console().unwrap().label(), "PS5-123");
+        assert_eq!(c.console().unwrap().wake_credential(), Some(0x1a2b3c4d));
+        let p = c.pairing().expect("pairing");
+        assert!(!serde_json::to_string(&c).unwrap().contains("\"pairing\""));
+
+        // Same PS5 paired again (new IP): replaced, not added.
+        c.add_console(&p, "192.168.1.50");
+        assert_eq!(c.consoles.len(), 1);
+        assert_eq!(c.host(), "192.168.1.50");
+        // A different PS5: added and selected.
+        assert_eq!(c.console().unwrap().model(), "PS5");
+        let other = Pairing { nickname: "PS4-111".into(), ps5: false, ..p.clone() };
+        c.add_console(&other, "192.168.1.88");
+        assert_eq!(c.consoles.len(), 2);
+        assert_eq!(c.selected, 1);
+        assert_eq!(c.console().unwrap().model(), "PS4");
+        assert!(!c.pairing().unwrap().ps5, "a PS4 connects as a PS4");
+        c.remove_console(1);
+        assert_eq!((c.consoles.len(), c.selected), (1, 0));
+        assert!(c.consoles[0].is("", "PS5-123", "10.0.0.1"));
+    }
+
+    #[test]
+    fn destination_urls() {
+        let d = |p, key: &str, server: &str| Destination { platform: p, enabled: true, key: key.into(), server: server.into() };
+        assert_eq!(d(Platform::Twitch, " live_1 ", "").url().unwrap(), "rtmps://ingest.global-contribute.live-video.net/app/live_1");
+        assert_eq!(d(Platform::YouTube, "abcd-efgh", "").url().unwrap(), "rtmps://a.rtmps.youtube.com/live2/abcd-efgh");
+        assert_eq!(d(Platform::Kick, "sk_1", "rtmps://x.global-contribute.live-video.net/app/").url().unwrap(), "rtmps://x.global-contribute.live-video.net/app/sk_1");
+        assert!(d(Platform::Kick, "sk_1", "").url().is_none(), "Kick needs its server");
+        assert!(d(Platform::Twitch, "", "").url().is_none());
+        assert_eq!(d(Platform::Custom, "", "rtmp://my.server/live/key").url().unwrap(), "rtmp://my.server/live/key");
+        assert!(d(Platform::Custom, "k", "http://nope").url().is_none());
+        assert_eq!(d(Platform::Twitch, "k", "").kbps(Quality::P1080_60), 6_000);
+        assert_eq!(d(Platform::Facebook, "k", "").kbps(Quality::P1080_60), 8_000);
     }
 }
 

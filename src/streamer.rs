@@ -1,6 +1,8 @@
 //! The ffmpeg side: takes the PS5's H.264 + PCM audio and
-//!  * in Preview mode, only decodes a small RGBA preview for the window;
-//!  * in Live mode, also re-encodes to Facebook's 1080p settings and pushes RTMPS.
+//!  * in Preview mode, decodes a small RGBA preview for the window;
+//!  * in Live mode, re-encodes to 1080p H.264/AAC and pushes RTMP(S) to one
+//!    platform. Each platform gets its own Live pipeline (own bitrate, own
+//!    connection), so trouble on one doesn't stall the others.
 //!
 //! Video goes in on ffmpeg's stdin, audio through a localhost TCP socket that
 //! ffmpeg connects to, the preview comes back on stdout and progress on stderr.
@@ -21,7 +23,6 @@ use std::time::{Duration, Instant};
 
 pub const PREVIEW_W: usize = 1280;
 pub const PREVIEW_H: usize = 720;
-pub const FACEBOOK_RTMPS: &str = "rtmps://live-api-s.facebook.com:443/rtmp/";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -126,7 +127,7 @@ pub fn make_slate(ffmpeg: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
     let small = (h / 36).max(12);
     let font = "fontfile='C\\:/Windows/Fonts/segoeui.ttf'";
     let with_text = format!(
-        "drawtext={font}:text='Reconnecting to the PS5':fontcolor=0xF5F5F5:fontsize={big}:x=(w-tw)/2:y=(h/2)-th,\
+        "drawtext={font}:text='Reconnecting to the console':fontcolor=0xF5F5F5:fontsize={big}:x=(w-tw)/2:y=(h/2)-th,\
          drawtext={font}:text='The stream will continue in a moment':fontcolor=0xC5F04A:fontsize={small}:x=(w-tw)/2:y=(h/2)+{small}"
     );
     for vf in [Some(with_text), None] {
@@ -153,14 +154,9 @@ pub fn make_slate(ffmpeg: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
 #[derive(Clone)]
 pub enum Mode {
     Preview,
-    /// `url` is normally `FACEBOOK_RTMPS` + stream key; tests use a file path.
-    Live { url: String },
-}
-
-impl Mode {
-    pub fn facebook(stream_key: &str) -> Mode {
-        Mode::Live { url: format!("{FACEBOOK_RTMPS}{}", stream_key.trim()) }
-    }
+    /// `url` is a platform's ingest URL with the stream key (tests use a
+    /// file path); `kbps` is the video bitrate for that platform.
+    Live { url: String, kbps: u32 },
 }
 
 #[derive(Default)]
@@ -198,7 +194,6 @@ pub type LogFn = Arc<dyn Fn(String) + Send + Sync>;
 
 pub struct Pipeline {
     child: Child,
-    live: bool,
     video_tx: Option<SyncSender<Vec<u8>>>,
     audio_tx: Option<SyncSender<Vec<u8>>>,
     got_keyframe: Arc<AtomicBool>,
@@ -249,13 +244,13 @@ impl Pipeline {
             None
         };
 
-        if let Mode::Live { url } = mode {
+        if let Mode::Live { url, kbps } = mode {
             let (w, h) = quality.size();
             let fps = quality.fps();
             args.extend(["-map", "0:v:0", "-map", "1:a:0"].map(String::from));
             args.extend(["-vf".into(), format!("scale={w}:{h}:flags=bicubic,format=yuv420p")]);
             args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), fps.to_string()]);
-            args.extend(encoder.args(quality.upload_bitrate_kbps(), fps));
+            args.extend(encoder.args(*kbps, fps));
             args.extend(
                 ["-af", "aresample=async=1000", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"]
                     .map(String::from),
@@ -269,10 +264,11 @@ impl Pipeline {
             args.push(url.clone());
         }
 
-        // Preview output (always last, so progress stats describe the Facebook output when live).
-        args.extend(["-map".into(), "0:v:0".into()]);
-        args.extend(["-vf".into(), format!("fps=30,scale={PREVIEW_W}:{PREVIEW_H}:flags=lanczos")]);
-        args.extend(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"].map(String::from));
+        if !live {
+            args.extend(["-map".into(), "0:v:0".into()]);
+            args.extend(["-vf".into(), format!("fps=30,scale={PREVIEW_W}:{PREVIEW_H}:flags=lanczos")]);
+            args.extend(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"].map(String::from));
+        }
 
         let mut child = command(ffmpeg)
             .args(&args)
@@ -355,7 +351,6 @@ impl Pipeline {
 
         Ok(Pipeline {
             child,
-            live,
             video_tx: Some(video_tx),
             audio_tx,
             got_keyframe,
@@ -407,10 +402,6 @@ impl Pipeline {
             }
             let _ = tx.try_send(bytes);
         }
-    }
-
-    pub fn is_live(&self) -> bool {
-        self.live
     }
 
     /// Gives a live pipeline the reconnect card to show during PS5 dropouts.
@@ -504,7 +495,7 @@ mod tests {
         let out = dir.join("dropout.flv");
         let _ = std::fs::remove_file(&out);
         let stats = Arc::new(Mutex::new(Stats::default()));
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: out.to_string_lossy().into_owned() }, Quality::P1080_60, detect_encoder(&ffmpeg),
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000 }, Quality::P1080_60, detect_encoder(&ffmpeg),
             (2, 48_000), Arc::new(Mutex::new(Preview::default())), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
         p.set_slate(Arc::new(card));
         let silence = vec![0i16; 480 * 2];
@@ -568,7 +559,7 @@ mod tests {
         });
         let stats = Arc::new(Mutex::new(Stats::default()));
         let url = format!("rtmp://127.0.0.1:{port}/rtmp/test-key");
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url }, Quality::P1080_60, Encoder::X264, (2, 48_000),
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url, kbps: 8_000 }, Quality::P1080_60, Encoder::X264, (2, 48_000),
             Arc::new(Mutex::new(Preview::default())), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
         let start = Instant::now();
         let silence = vec![0i16; 480 * 2];
@@ -632,7 +623,7 @@ mod tests {
 
         let live_stats = Arc::new(Mutex::new(Stats::default()));
         let encoder = detect_encoder(&ffmpeg);
-        let live = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into() }, Quality::P1080_60, encoder, (2, 48_000), preview.clone(), live_stats.clone(), log).unwrap();
+        let live = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000 }, Quality::P1080_60, encoder, (2, 48_000), preview.clone(), live_stats.clone(), log).unwrap();
         std::thread::spawn(move || drop(prev));
 
         for (n, au) in frames {
@@ -653,6 +644,73 @@ mod tests {
         assert!(live_frames > 200, "live pipeline only encoded {live_frames} frames");
         let v = probe(&ffmpeg, &received, &["-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0"]);
         assert_eq!(v, "h264,1920,1080");
+    }
+
+    /// Going live on two platforms: one ffmpeg each, at its own bitrate.
+    /// Platform B's server goes away after 3 s; its ffmpeg must exit on its
+    /// own while platform A keeps receiving the whole stream. Both are local
+    /// RTMP receivers (ffmpeg -listen), never a real platform.
+    #[test]
+    #[ignore]
+    fn one_platform_dropping_leaves_the_other_live() {
+        let ffmpeg = find_ffmpeg("").expect("ffmpeg on PATH");
+        let dir = std::env::temp_dir().join("consolecast-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let aus = ps5_like_stream(&ffmpeg, &dir, 10);
+        let listen = |port: u16, out: &Path| {
+            let _ = std::fs::remove_file(out);
+            command(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/app/key"), "-c", "copy", "-f", "flv"])
+                .arg(out)
+                .spawn()
+                .unwrap()
+        };
+        let (a_out, b_out) = (dir.join("platform-a.flv"), dir.join("platform-b.flv"));
+        let mut a_server = listen(19361, &a_out);
+        let mut b_server = listen(19362, &b_out);
+        std::thread::sleep(Duration::from_millis(800));
+
+        let encoder = detect_encoder(&ffmpeg);
+        let preview = Arc::new(Mutex::new(Preview::default()));
+        let start_out = |port: u16, kbps: u32, stats: &Arc<Mutex<Stats>>| {
+            let name = format!("platform {port}");
+            Pipeline::start(&ffmpeg, &Mode::Live { url: format!("rtmp://127.0.0.1:{port}/app/key"), kbps }, Quality::P1080_60, encoder, (2, 48_000),
+                preview.clone(), stats.clone(), Arc::new(move |l| eprintln!("[{name}] {l}"))).unwrap()
+        };
+        let (a_stats, b_stats) = (Arc::new(Mutex::new(Stats::default())), Arc::new(Mutex::new(Stats::default())));
+        let a = start_out(19361, 8_000, &a_stats);
+        let b = start_out(19362, 6_000, &b_stats);
+
+        let start = Instant::now();
+        let silence = vec![0i16; 480 * 2];
+        let mut b_exit_at = None;
+        for (n, au) in aus.iter().enumerate() {
+            let due = start + Duration::from_micros(n as u64 * 16_667);
+            while Instant::now() < due {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if n == 180 {
+                let _ = b_server.kill(); // platform B goes away
+            }
+            for p in [&a, &b] {
+                p.send_video(au, None);
+                p.send_audio(&silence);
+            }
+            if b_exit_at.is_none() && b_stats.lock().unwrap().exited.is_some() {
+                b_exit_at = Some(start.elapsed());
+            }
+            assert!(a_stats.lock().unwrap().exited.is_none(), "platform A stopped at frame {n}");
+        }
+        let a_frames = a_stats.lock().unwrap().frames;
+        drop(a);
+        drop(b);
+        let _ = a_server.wait();
+        let _ = b_server.wait();
+        eprintln!("A frames={a_frames}, B exited after {b_exit_at:?}: {:?}", b_stats.lock().unwrap().exited);
+        assert!(b_exit_at.is_some(), "platform B's ffmpeg never noticed its server was gone");
+        assert!(a_frames > 500, "platform A only encoded {a_frames} frames");
+        let dur = probe(&ffmpeg, &a_out, &["-show_entries", "format=duration", "-of", "csv=p=0"]);
+        assert!(dur.parse::<f64>().unwrap_or(0.0) > 9.0, "platform A got only {dur} s");
     }
 
     /// Feeds 6 s of synthetic 1080p60 "PS5" video + silence through the real
@@ -686,7 +744,7 @@ mod tests {
         let encoder = detect_encoder(&ffmpeg);
         let p = Pipeline::start(
             &ffmpeg,
-            &Mode::Live { url: out.to_string_lossy().into_owned() },
+            &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000 },
             Quality::P1080_60,
             encoder,
             (2, 48_000),
@@ -727,7 +785,7 @@ mod tests {
         for w in key_times.windows(2) {
             assert!((w[1] - w[0] - 2.0).abs() < 0.1, "keyframe gap {:.2}s", w[1] - w[0]);
         }
-        assert!(preview_frames > 30, "preview produced only {preview_frames} frames");
+        assert_eq!(preview_frames, 0, "live pipelines leave the preview to the preview pipeline");
     }
 }
 

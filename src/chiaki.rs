@@ -19,6 +19,8 @@ pub struct Pairing {
     pub regist_key: [u8; 16],
     pub rp_key: [u8; 16],
     pub nickname: String,
+    /// PS5 (true) or PS4 (false).
+    pub ps5: bool,
 }
 
 /// Everything the session reports back. Called from libchiaki's threads, so
@@ -109,16 +111,17 @@ unsafe extern "C" fn event_cb(kind: c_int, reason: c_int, text: *const c_char, u
     s.event(ev);
 }
 
-/// Pairs with the PS5 using the 8-digit code from
-/// Settings → System → Remote Play → Link Device. Blocks for a few seconds.
-pub fn register(host: &str, account_id: [u8; 8], pin: u32, sink: Arc<dyn SessionSink>) -> Result<Pairing> {
+/// Pairs with a PS5 (Settings → System → Remote Play → Link Device) or a
+/// PS4 (Settings → Remote Play Connection Settings → Add Device) using the
+/// 8-digit code it shows. Blocks for a few seconds.
+pub fn register(host: &str, account_id: [u8; 8], pin: u32, ps5: bool, sink: Arc<dyn SessionSink>) -> Result<Pairing> {
     init();
     let host_c = CString::new(host.trim())?;
     let boxed: Box<SinkBox> = Box::new(sink);
     let user = &*boxed as *const SinkBox as *mut c_void;
     let mut out = ffi::lb_registered::default();
     let r = unsafe {
-        ffi::lb_regist(host_c.as_ptr(), account_id.as_ptr(), pin, Some(log_cb), user, &mut out)
+        ffi::lb_regist(host_c.as_ptr(), account_id.as_ptr(), pin, ps5 as c_int, Some(log_cb), user, &mut out)
     };
     drop(boxed);
     match r {
@@ -128,11 +131,12 @@ pub fn register(host: &str, account_id: [u8; 8], pin: u32, sink: Arc<dyn Session
                 regist_key: out.regist_key,
                 rp_key: out.rp_key,
                 nickname: String::from_utf8_lossy(&out.nickname[..end]).into_owned(),
+                ps5,
             })
         }
         1 => bail!(
-            "The PS5 refused the pairing. Check the IP, that the code hasn't expired, \
-             and that the PSN account is a user on this PS5."
+            "The console refused the pairing. Check the IP, that the code hasn't expired, \
+             and that the PSN account is a user on this console."
         ),
         2 => bail!("Pairing was canceled."),
         e => {
@@ -178,6 +182,7 @@ impl Session {
             height: profile.height,
             fps: profile.fps,
             bitrate_kbps: profile.bitrate_kbps,
+            ps5: pairing.ps5 as u32,
         };
         let user = Box::into_raw(Box::new(sink));
         let cbs = ffi::lb_callbacks {
@@ -240,7 +245,7 @@ mod tests {
     /// 192.0.2.1 is a reserved address that never answers.
     #[test]
     fn keyframe_requests_while_connecting_do_not_crash() {
-        let pairing = Pairing { regist_key: [1; 16], rp_key: [2; 16], nickname: String::new() };
+        let pairing = Pairing { regist_key: [1; 16], rp_key: [2; 16], nickname: String::new(), ps5: true };
         let profile = VideoProfile { width: 1920, height: 1080, fps: 60, bitrate_kbps: 15_000 };
         let sink = Arc::new(Recorder::default());
         let session = Session::start("192.0.2.1", &pairing, [3; 8], &profile, sink.clone()).expect("session starts");

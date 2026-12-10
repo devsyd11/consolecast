@@ -50,6 +50,7 @@ pub struct lb_connect {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    pub ps5: u32,
 }
 
 #[repr(C)]
@@ -65,6 +66,7 @@ unsafe extern "C" {
         host: *const c_char,
         account_id: *const u8,
         pin: u32,
+        ps5: c_int,
         log_cb: Option<lb_log_cb>,
         log_user: *mut c_void,
         out: *mut lb_registered,
