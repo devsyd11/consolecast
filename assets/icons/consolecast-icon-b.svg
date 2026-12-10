@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>ConsoleCast icon B: C-shaped signal ring with play button and live dot</title>
+  <rect width="1024" height="1024" rx="224" fill="#C5F04A"/>
+  <!-- C ring with a gap on the right -->
+  <path d="M741.8 704.8 A300 300 0 1 1 741.8 319.2" fill="none" stroke="#0A0A0B" stroke-width="92" stroke-linecap="round"/>
+  <!-- play button -->
+  <path d="M452 404 L452 620 L626 512 Z" fill="#0A0A0B" stroke="#0A0A0B" stroke-width="44" stroke-linejoin="round"/>
+  <!-- live dot in the gap -->
+  <circle cx="808" cy="512" r="58" fill="#DC2626"/>
+  <circle cx="808" cy="512" r="58" fill="none" stroke="#0A0A0B" stroke-width="14"/>
+</svg>

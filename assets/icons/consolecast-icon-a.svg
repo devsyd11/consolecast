@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>ConsoleCast icon A: controller with broadcast waves</title>
+  <rect width="1024" height="1024" rx="224" fill="#0A0A0B"/>
+  <rect x="8" y="8" width="1008" height="1008" rx="218" fill="none" stroke="#27272A" stroke-width="16"/>
+  <!-- broadcast waves -->
+  <g fill="none" stroke="#C5F04A" stroke-width="46" stroke-linecap="round">
+    <path d="M441.3 295.7 A110 110 0 0 1 582.7 295.7"/>
+    <path d="M389.9 234.5 A190 190 0 0 1 634.1 234.5"/>
+  </g>
+  <circle cx="512" cy="372" r="30" fill="#DC2626"/>
+  <!-- controller -->
+  <g fill="#C5F04A">
+    <rect x="212" y="450" width="600" height="270" rx="135"/>
+    <circle cx="320" cy="690" r="108"/>
+    <circle cx="704" cy="690" r="108"/>
+  </g>
+  <g fill="#0A0A0B">
+    <rect x="292" y="562" width="136" height="40" rx="12"/>
+    <rect x="340" y="514" width="40" height="136" rx="12"/>
+    <circle cx="664" cy="548" r="28"/>
+    <circle cx="728" cy="612" r="28"/>
+  </g>
+</svg>

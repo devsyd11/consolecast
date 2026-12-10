@@ -1,0 +1,34 @@
+// ConsoleCast: stream your PS5 to Facebook Live through PS5 Remote Play.
+// Hide the console window in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod chiaki;
+mod config;
+mod cpuid;
+mod ffi;
+mod h264;
+mod psn;
+mod streamer;
+
+/// The app icon (Sample A), also used for the sidebar logo.
+pub const ICON_PNG: &[u8] = include_bytes!("../assets/consolecast-256.png");
+
+fn main() -> eframe::Result {
+    chiaki::init();
+    config::migrate_from_livebridge();
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("ConsoleCast")
+        .with_app_id("ConsoleCast")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([1120.0, 720.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native(
+        "ConsoleCast",
+        options,
+        Box::new(|cc| Ok(Box::new(app::ConsoleCastApp::new(cc)))),
+    )
+}
