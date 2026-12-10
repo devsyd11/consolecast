@@ -7,9 +7,26 @@ PS Remote Play app does. It re-encodes the picture to Facebook's recommended
 settings on your GPU and sends it to Facebook Live. You keep playing on your TV
 with your controller as usual.
 
+![ConsoleCast's Stream screen](docs-screenshot-main.png)
+
 ```
 PS5 ──Remote Play (H.264 1080p60 + Opus)──▶ ConsoleCast ──ffmpeg (NVENC, AAC)──▶ rtmps://live-api-s.facebook.com
 ```
+
+> **Unofficial.** ConsoleCast is not affiliated with, made by or endorsed by
+> Sony Interactive Entertainment or Meta. "PlayStation" and "PS5" are
+> trademarks of Sony Interactive Entertainment; they are used here only to say
+> which console the app works with.
+
+## Download
+
+Ready-made downloads will be published under
+[Releases](https://github.com/devsyd11/consolecast/releases). Until then, build
+it yourself (see [Building](#building-windows)).
+
+You also need **ffmpeg** (any recent Windows build with `h264_nvenc`, such as
+the "essentials" build from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/)).
+Put `ffmpeg.exe` next to `consolecast.exe` or on your PATH.
 
 ## Using it
 
@@ -24,10 +41,13 @@ PS5 ──Remote Play (H.264 1080p60 + Opus)──▶ ConsoleCast ──ffmpeg (
      **Pair PS5**.
 2. **Go live.**
    - Paste your Facebook stream key from **Live Producer → Streaming software**.
-   - Pick **1080p60**, then click **Connect to PS5**.
-   - Wait for the pre-stream check to show green, then click **Go live**.
+   - Pick **1080p60**, then click **Connect PS5**.
+   - Wait for the **Ready check** to show 4 of 4, then click **Go live**.
+   - In Facebook's Live Producer, press **Go live** there too to make the
+     video public.
 
-Settings are saved in `%APPDATA%\ConsoleCast\config.json`.
+Settings are saved in `%APPDATA%\ConsoleCast\config.json` and the log of the
+last run in `%APPDATA%\ConsoleCast\consolecast.log` (stream keys are hidden).
 
 ### Tips
 
@@ -37,6 +57,18 @@ Settings are saved in `%APPDATA%\ConsoleCast\config.json`.
   account, not the one you play on.
 - Facebook may mute or cut streams that play copyrighted music. Turn off
   in-game radio or soundtracks where you can.
+- If the PS5 says Remote Play is **already in use**, wait 10–20 seconds (it is
+  still releasing the last session) or close the other Remote Play app.
+- Viewers see the stream 10–30 seconds late. That delay is Facebook's own
+  processing; ConsoleCast itself adds well under a second.
+
+### Use at your own risk
+
+ConsoleCast talks to the PS5 with an unofficial Remote Play client
+([chiaki-ng](https://github.com/streetpea/chiaki-ng)). People have used such
+clients for years and we know of no account bans for it, but Sony does not
+approve or support it. Games or scenes that the PS5 blocks from Remote Play
+are blocked here too.
 
 ## Building (Windows)
 
@@ -78,8 +110,21 @@ when you share the app.
 | `src/app.rs` | The egui window: pairing, ready and live screens |
 | `scripts/build-deps.ps1` | Builds libchiaki and its C dependencies |
 
+## Credits
+
+- PS5 Remote Play connection powered by
+  [chiaki-ng](https://github.com/streetpea/chiaki-ng) (AGPL-3.0), which
+  continues the original [Chiaki](https://git.sr.ht/~thestr4ng3r/chiaki)
+  project. ConsoleCast would not exist without their reverse-engineering work.
+- Encoding and streaming by [FFmpeg](https://ffmpeg.org/).
+- UI built with [egui](https://github.com/emilk/egui).
+
 ## License
 
-ConsoleCast links chiaki-ng's libchiaki, which is AGPL-3.0. If you share
-ConsoleCast with anyone, you must also share its source code under the AGPL.
-For personal use, there's nothing to do.
+ConsoleCast is free software, licensed under the
+[GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0), because it is
+built on chiaki-ng's AGPL-3.0 library.
+
+In short: you may use, study, change and share ConsoleCast, including
+changed versions, as long as you share their source code under the same
+licence. See [LICENSE](LICENSE) for the full terms.
