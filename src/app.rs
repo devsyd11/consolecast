@@ -82,6 +82,11 @@ struct Incoming {
     fps: f32,
     window_start: Option<Instant>,
     window_frames: u32,
+    window_lost: u32,
+    /// Frames the PS5 lost on the network in the last ~1 s window.
+    lost_per_sec: f32,
+    /// Last time any frame was lost, for the health message.
+    last_loss: Option<Instant>,
     last_frame: Option<Instant>,
 }
 
@@ -101,6 +106,23 @@ struct Hub {
     param_sets: Mutex<Option<Vec<u8>>>,
     /// Frames received this session (for the first-frames diagnostics).
     frames_seen: AtomicU32,
+    /// Frames the PS5 reported lost on the network (Wi-Fi trouble).
+    frames_lost_total: AtomicU32,
+    /// Times ffmpeg's input queue was full, and frames thrown away waiting for a keyframe.
+    fell_behind: AtomicU32,
+    discarded: AtomicU32,
+    /// Which Remote Play session is current. Each session reports through a
+    /// `SessionTap` holding its number; reports from an older session (e.g.
+    /// its "ended" notice arriving after a reconnect) are ignored.
+    session_gen: AtomicU32,
+    /// Moments (at least 1 s apart) when the PS5 lost frames, last 60 s.
+    bad_moments: Mutex<VecDeque<Instant>>,
+    /// The PS5 draws "Remote Play connected" over its video for ~5 s after
+    /// each connection. Until this time, live pipelines get the reconnect
+    /// card instead of PS5 video, so viewers never see that message.
+    hide_until: Mutex<Option<Instant>>,
+    /// The "Reconnecting to the PS5" keyframe for this size, made once.
+    slate: Mutex<Option<((u32, u32), Arc<Vec<u8>>)>>,
     log_file: Mutex<Option<std::fs::File>>,
 }
 
@@ -126,6 +148,13 @@ impl Hub {
             keyframe_needed: AtomicBool::new(false),
             param_sets: Mutex::new(None),
             frames_seen: AtomicU32::new(0),
+            frames_lost_total: AtomicU32::new(0),
+            fell_behind: AtomicU32::new(0),
+            discarded: AtomicU32::new(0),
+            session_gen: AtomicU32::new(0),
+            bad_moments: Mutex::new(VecDeque::new()),
+            hide_until: Mutex::new(None),
+            slate: Mutex::new(None),
             log_file: Mutex::new(log_file),
         }
     }
@@ -150,6 +179,45 @@ impl Hub {
     }
 }
 
+/// A session's view of the hub: passes reports on only while that session
+/// is still the current one.
+struct SessionTap {
+    hub: Arc<Hub>,
+    id: u32,
+}
+
+impl SessionTap {
+    fn current(&self) -> bool {
+        self.hub.session_gen.load(Ordering::Relaxed) == self.id
+    }
+}
+
+impl SessionSink for SessionTap {
+    fn log(&self, level: LogLevel, msg: &str) {
+        self.hub.log(level, msg); // old sessions' shutdown lines are still useful
+    }
+    fn video(&self, annexb: &[u8], frames_lost: i32) {
+        if self.current() {
+            self.hub.video(annexb, frames_lost);
+        }
+    }
+    fn audio_format(&self, channels: u32, rate: u32) {
+        if self.current() {
+            self.hub.audio_format(channels, rate);
+        }
+    }
+    fn audio(&self, pcm: &[i16]) {
+        if self.current() {
+            self.hub.audio(pcm);
+        }
+    }
+    fn event(&self, event: SessionEvent) {
+        if self.current() {
+            self.hub.event(event);
+        }
+    }
+}
+
 impl SessionSink for Hub {
     fn log(&self, level: LogLevel, msg: &str) {
         let tag = match level {
@@ -163,6 +231,9 @@ impl SessionSink for Hub {
     fn video(&self, annexb: &[u8], frames_lost: i32) {
         let now = Instant::now();
         let n = self.frames_seen.fetch_add(1, Ordering::Relaxed);
+        if frames_lost > 0 {
+            self.frames_lost_total.fetch_add(frames_lost as u32, Ordering::Relaxed);
+        }
         if n < 5 || (frames_lost > 0 && n < 600) {
             self.push_log(format!("Video frame {n}: {} bytes, {} (lost {frames_lost})", annexb.len(), h264::describe(annexb)));
         }
@@ -176,19 +247,41 @@ impl SessionSink for Hub {
             }
             inc.last_frame = Some(now);
             inc.window_frames += 1;
+            if frames_lost > 0 {
+                inc.window_lost += frames_lost as u32;
+                inc.last_loss = Some(now);
+                let mut b = self.bad_moments.lock().unwrap();
+                if b.back().is_none_or(|t| now.duration_since(*t) > Duration::from_secs(1)) {
+                    b.push_back(now);
+                }
+                while b.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
+                    b.pop_front();
+                }
+            }
             let start = *inc.window_start.get_or_insert(now);
             let el = now.duration_since(start).as_secs_f32();
             if el >= 1.0 {
                 inc.fps = inc.window_frames as f32 / el;
+                inc.lost_per_sec = inc.window_lost as f32 / el;
                 inc.window_frames = 0;
+                inc.window_lost = 0;
                 inc.window_start = Some(now);
             }
         }
         if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
+            if p.is_live() && self.hide_until.lock().unwrap().is_some_and(|t| now < t) {
+                return; // "Remote Play connected" is on screen: viewers get the card
+            }
             let waiting = p.waiting_for_keyframe();
             let ps = self.param_sets.lock().unwrap().clone();
             if !p.send_video(annexb, ps.as_deref()) {
                 self.keyframe_needed.store(true, Ordering::Relaxed);
+                let k = self.fell_behind.fetch_add(1, Ordering::Relaxed) + 1;
+                if k <= 5 || k % 20 == 0 {
+                    self.push_log(format!("ffmpeg fell behind (queue full, {k} times so far): skipping to the next keyframe"));
+                }
+            } else if waiting && p.waiting_for_keyframe() {
+                self.discarded.fetch_add(1, Ordering::Relaxed);
             } else if waiting && !p.waiting_for_keyframe() {
                 self.push_log(format!("Keyframe found at frame {n} ({}), video flowing to ffmpeg", h264::describe(annexb)));
             }
@@ -213,6 +306,7 @@ impl SessionSink for Hub {
     fn event(&self, event: SessionEvent) {
         match event {
             SessionEvent::Connected => {
+                *self.hide_until.lock().unwrap() = Some(Instant::now() + PS5_MESSAGE_HIDE);
                 *self.conn.lock().unwrap() = Conn::Connected;
                 self.push_log("Connected to PS5".into());
             }
@@ -250,6 +344,21 @@ pub struct ConsoleCastApp {
     screen: Screen,
     session: Option<Session>,
     live: bool,
+    /// When Go live was pressed; survives automatic reconnects.
+    live_since: Option<Instant>,
+    /// Automatic Facebook reconnects in a row (reset after a healthy minute).
+    reconnects: u32,
+    last_reconnect: Option<Instant>,
+    /// While live: when the PS5 video was lost, and when to try Remote Play again.
+    ps5_lost_since: Option<Instant>,
+    ps5_retry_at: Option<Instant>,
+    /// Automatic quality: index into `Quality::ps5_levels` (0 = as chosen).
+    ps5_level: usize,
+    level_changed: Instant,
+    /// Doubles the clean time needed before trying a higher level again,
+    /// each time a step up had to be undone quickly.
+    upgrade_backoff: u32,
+    stepped_up_last: bool,
     stop_requested: bool,
     preview: Arc<Mutex<Preview>>,
     preview_seq: u64,
@@ -304,6 +413,15 @@ impl ConsoleCastApp {
             screen,
             session: None,
             live: false,
+            live_since: None,
+            reconnects: 0,
+            last_reconnect: None,
+            ps5_lost_since: None,
+            ps5_retry_at: None,
+            ps5_level: 0,
+            level_changed: Instant::now(),
+            upgrade_backoff: 0,
+            stepped_up_last: false,
             stop_requested: false,
             preview: Arc::new(Mutex::new(Preview::default())),
             preview_seq: 0,
@@ -351,18 +469,18 @@ impl ConsoleCastApp {
 
     fn connect(&mut self) {
         self.error = None;
-        let (Some(pairing), Ok(account)) = (self.cfg.pairing(), self.cfg.account_id()) else {
+        if self.cfg.pairing().is_none() || self.cfg.account_id().is_err() {
             self.screen = Screen::Pairing;
             return;
-        };
+        }
         let Some(ffmpeg) = self.ffmpeg.clone() else {
             self.error = Some("ffmpeg.exe wasn't found. Put it next to ConsoleCast.exe or on your PATH.".into());
             return;
         };
-        *self.hub.incoming.lock().unwrap() = Incoming::default();
-        *self.hub.param_sets.lock().unwrap() = None;
-        self.hub.frames_seen.store(0, Ordering::Relaxed);
-        *self.hub.conn.lock().unwrap() = Conn::Connecting;
+        self.ps5_level = 0;
+        self.upgrade_backoff = 0;
+        self.level_changed = Instant::now();
+        self.hub.bad_moments.lock().unwrap().clear();
         // Preview pipeline first, so the first keyframe isn't missed.
         let stats = Arc::new(Mutex::new(Stats::default()));
         match Pipeline::start(&ffmpeg, &Mode::Preview, self.cfg.quality, Encoder::X264, (2, 48_000), self.preview.clone(), stats.clone(), self.log_fn()) {
@@ -372,16 +490,37 @@ impl ConsoleCastApp {
             }
             Err(e) => self.hub.push_log(format!("preview: {e:#}")),
         }
-        let q = self.cfg.quality;
-        let (width, height) = q.size();
-        let profile = VideoProfile { width, height, fps: q.fps(), bitrate_kbps: q.ps5_bitrate_kbps() };
+        if !self.start_session() {
+            self.replace_pipeline(None);
+        }
+    }
+
+    /// Opens a Remote Play session to the saved PS5 (also used to reconnect
+    /// while live). On failure `hub.conn` is `Ended` with the reason.
+    fn start_session(&mut self) -> bool {
+        let (Some(pairing), Ok(account)) = (self.cfg.pairing(), self.cfg.account_id()) else {
+            return false;
+        };
+        // last_frame = now gives a new session a few seconds to send video.
+        *self.hub.incoming.lock().unwrap() = Incoming { last_frame: Some(Instant::now()), ..Default::default() };
+        *self.hub.param_sets.lock().unwrap() = None;
+        self.hub.frames_seen.store(0, Ordering::Relaxed);
+        *self.hub.conn.lock().unwrap() = Conn::Connecting;
+        let levels = self.cfg.quality.ps5_levels();
+        let (width, height, fps, bitrate_kbps) = levels[self.ps5_level.min(levels.len() - 1)];
+        let profile = VideoProfile { width, height, fps, bitrate_kbps };
         let host = self.cfg.ps5_ip.clone();
-        self.hub.push_log(format!("Connecting to {host} at {}…", q.label()));
-        match Session::start(&host, &pairing, account, &profile, self.hub.clone()) {
-            Ok(s) => self.session = Some(s),
+        self.hub.push_log(format!("Connecting to {host} at {}…", level_label(levels[self.ps5_level.min(levels.len() - 1)])));
+        let id = self.hub.session_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let tap = Arc::new(SessionTap { hub: self.hub.clone(), id });
+        match Session::start(&host, &pairing, account, &profile, tap) {
+            Ok(s) => {
+                self.session = Some(s);
+                true
+            }
             Err(e) => {
                 *self.hub.conn.lock().unwrap() = Conn::Ended(Some(format!("{e:#}")));
-                self.replace_pipeline(None);
+                false
             }
         }
     }
@@ -389,6 +528,7 @@ impl ConsoleCastApp {
     fn disconnect(&mut self) {
         self.live = false;
         self.replace_pipeline(None);
+        self.hub.session_gen.fetch_add(1, Ordering::Relaxed); // ignore the old session from now on
         if let Some(s) = self.session.take() {
             std::thread::spawn(move || drop(s)); // stopping joins threads; keep the UI responsive
         }
@@ -409,9 +549,20 @@ impl ConsoleCastApp {
 
     fn go_live(&mut self) {
         self.error = None;
+        if self.start_live_pipeline() {
+            self.live_since = Some(Instant::now());
+            self.reconnects = 0;
+            self.last_reconnect = None;
+            self.ps5_lost_since = None;
+            self.ps5_retry_at = None;
+        }
+    }
+
+    /// Starts (or restarts) the Facebook ffmpeg. Returns false on failure.
+    fn start_live_pipeline(&mut self) -> bool {
         let (Some(ffmpeg), Some(Ok(encoder))) = (self.ffmpeg.clone(), self.encoder_ready.clone()) else {
             self.error = Some("The video encoder isn't ready yet.".into());
-            return;
+            return false;
         };
         let audio = *self.hub.audio_fmt.lock().unwrap();
         let mode = Mode::facebook(&self.cfg.stream_key);
@@ -426,14 +577,67 @@ impl ConsoleCastApp {
                 self.live = true;
                 self.stop_requested = false;
                 self.hub.push_log(format!("Going live with {}", encoder.label()));
+                self.give_slate(&ffmpeg);
+                true
             }
-            Err(e) => self.error = Some(format!("Couldn't start streaming: {e:#}")),
+            Err(e) => {
+                self.error = Some(format!("Couldn't start streaming: {e:#}"));
+                false
+            }
+        }
+    }
+
+    /// Hands the live pipeline the reconnect card, making it first if needed
+    /// (in the background: it takes ffmpeg a moment).
+    fn give_slate(&self, ffmpeg: &std::path::Path) {
+        let size = self.cfg.quality.size();
+        let cached = self.hub.slate.lock().unwrap().as_ref().filter(|(s, _)| *s == size).map(|(_, c)| c.clone());
+        if let Some(card) = cached {
+            if let Some(p) = self.hub.pipeline.lock().unwrap().as_ref() {
+                p.set_slate(card);
+            }
+            return;
+        }
+        let (hub, ffmpeg) = (self.hub.clone(), ffmpeg.to_path_buf());
+        std::thread::spawn(move || match streamer::make_slate(&ffmpeg, size.0, size.1) {
+            Some(card) => {
+                let card = Arc::new(card);
+                *hub.slate.lock().unwrap() = Some((size, card.clone()));
+                if let Some(p) = hub.pipeline.lock().unwrap().as_ref() {
+                    p.set_slate(card);
+                }
+            }
+            None => hub.push_log("Couldn't make the reconnect card; PS5 dropouts will pause the stream".into()),
+        });
+    }
+
+    /// The Facebook connection dropped or stalled: start a fresh ffmpeg on the
+    /// same stream key (Facebook resumes the same live video), up to 5 times
+    /// in a row before giving up and showing `why`.
+    fn reconnect_live(&mut self, why: String) {
+        if self.last_reconnect.is_some_and(|t| t.elapsed() > Duration::from_secs(90)) {
+            self.reconnects = 0;
+        }
+        if self.reconnects >= 5 {
+            self.hub.push_log(format!("Giving up after {} reconnects: {why}", self.reconnects));
+            self.error = Some(why);
+            self.stop_live();
+            return;
+        }
+        self.reconnects += 1;
+        self.last_reconnect = Some(Instant::now());
+        self.hub.push_log(format!("Reconnecting to Facebook (attempt {}): {}", self.reconnects, why.lines().next().unwrap_or("")));
+        if !self.start_live_pipeline() {
+            self.stop_live();
         }
     }
 
     fn stop_live(&mut self) {
         self.stop_requested = true;
         self.live = false;
+        self.live_since = None;
+        self.ps5_lost_since = None;
+        self.ps5_retry_at = None;
         let Some(ffmpeg) = self.ffmpeg.clone() else { return };
         let stats = Arc::new(Mutex::new(Stats::default()));
         let preview = Pipeline::start(&ffmpeg, &Mode::Preview, self.cfg.quality, Encoder::X264, (2, 48_000), self.preview.clone(), stats.clone(), self.log_fn()).ok();
@@ -445,6 +649,104 @@ impl ConsoleCastApp {
     }
 
     // ------------------------------------------------------------ background
+
+    /// Automatic quality while live: repeated frame loss steps the PS5 down a
+    /// level (less data on a weak home network); a long clean stretch steps
+    /// it back up. Changing level reopens Remote Play (~5-10 s on the
+    /// reconnect card), so it only reacts to repeated trouble.
+    fn adapt_ps5_quality(&mut self) {
+        if self.ps5_lost_since.is_some() || !matches!(self.conn(), Conn::Connected) {
+            return;
+        }
+        let levels = self.cfg.quality.ps5_levels();
+        let since_change = self.level_changed.elapsed();
+        let recent_bad = {
+            let b = self.hub.bad_moments.lock().unwrap();
+            b.iter().filter(|t| t.elapsed() < Duration::from_secs(30)).count()
+        };
+        let clean_needed = Duration::from_secs(300 << self.upgrade_backoff.min(3)); // 5, 10, 20, 40 min
+        let last_bad = self.hub.bad_moments.lock().unwrap().back().copied();
+        let clean_for = last_bad.map_or(since_change, |t| t.elapsed().min(since_change));
+        let new_level = if recent_bad >= 3 && since_change > Duration::from_secs(20) && self.ps5_level + 1 < levels.len() {
+            // A step up that goes wrong within 2 min: wait longer before the next one.
+            if since_change < Duration::from_secs(120) && self.stepped_up_last {
+                self.upgrade_backoff += 1;
+            }
+            self.stepped_up_last = false;
+            self.ps5_level + 1
+        } else if self.ps5_level > 0 && clean_for > clean_needed {
+            self.stepped_up_last = true;
+            self.ps5_level - 1
+        } else {
+            return;
+        };
+        let (from, to) = (level_label(levels[self.ps5_level]), level_label(levels[new_level]));
+        self.hub.push_log(if new_level > self.ps5_level {
+            format!("Weak PS5 connection ({recent_bad} glitches in 30 s): lowering quality {from} -> {to}")
+        } else {
+            format!("PS5 connection clean for {} min: raising quality {from} -> {to}", clean_for.as_secs() / 60)
+        });
+        self.ps5_level = new_level;
+        self.level_changed = Instant::now();
+        self.hub.bad_moments.lock().unwrap().clear();
+        // Reopen Remote Play at the new level through the reconnect path; the
+        // PS5 needs a few seconds before it accepts the new session.
+        self.hub.session_gen.fetch_add(1, Ordering::Relaxed);
+        if let Some(s) = self.session.take() {
+            std::thread::spawn(move || drop(s));
+        }
+        *self.hub.conn.lock().unwrap() = Conn::Ended(None);
+        self.ps5_lost_since = Some(Instant::now());
+        self.ps5_retry_at = Some(Instant::now() + Duration::from_secs(4));
+    }
+
+    fn watch_ps5(&mut self) {
+        let conn = self.conn();
+        let now = Instant::now();
+        let video_recent = self.hub.incoming.lock().unwrap().last_frame.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        let attempt_over = self.ps5_retry_at.is_none_or(|t| now >= t);
+        let dead = match conn {
+            Conn::Ended(_) | Conn::Idle => true,
+            Conn::Connected => !video_recent,
+            Conn::Connecting => self.ps5_lost_since.is_some() && attempt_over,
+        };
+        if !dead {
+            if matches!(conn, Conn::Connected) && video_recent {
+                if let Some(t) = self.ps5_lost_since.take() {
+                    self.hub.push_log(format!("PS5 back after {} s", t.elapsed().as_secs()));
+                    self.ps5_retry_at = None;
+                }
+            }
+            return;
+        }
+        let since = *self.ps5_lost_since.get_or_insert_with(|| {
+            self.hub.push_log(match &conn {
+                Conn::Ended(Some(r)) => format!("PS5 connection lost ({r}); reconnecting while staying live"),
+                _ => "No video from the PS5 for 5 s; reconnecting while staying live".into(),
+            });
+            now
+        });
+        if since.elapsed() > Duration::from_secs(180) {
+            self.hub.push_log("Gave up reconnecting to the PS5 after 3 minutes".into());
+            self.error = Some("Lost the connection to the PS5 and couldn't get it back, so the stream was stopped. \
+                               A network cable on the PS5 avoids most dropouts."
+                .into());
+            self.disconnect();
+            *self.hub.conn.lock().unwrap() = Conn::Ended(Some("Lost the connection to the PS5".into()));
+            return;
+        }
+        if attempt_over {
+            self.hub.session_gen.fetch_add(1, Ordering::Relaxed);
+            if let Some(s) = self.session.take() {
+                std::thread::spawn(move || drop(s));
+            }
+            // The PS5 refuses a new session for a few seconds after the old
+            // one ("already in use"), so attempts are 8 s apart.
+            self.ps5_retry_at = Some(now + Duration::from_secs(8));
+            self.hub.push_log("Reopening Remote Play…".into());
+            self.start_session();
+        }
+    }
 
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(r) = take_task(&mut self.encoder) {
@@ -479,8 +781,15 @@ impl ConsoleCastApp {
         }
 
         // Session ended on its own (PS5 went to sleep, network dropped…).
-        if let Conn::Ended(err) = self.conn() {
-            if self.session.is_some() || self.live {
+        // While live, a lost PS5 (session ended, or no video for 5 s - the
+        // PS5 sometimes drops the connection without libchiaki noticing)
+        // doesn't end the stream: Facebook gets the reconnect card while
+        // Remote Play is reopened, for up to 3 minutes.
+        if self.live {
+            self.watch_ps5();
+            self.adapt_ps5_quality();
+        } else if let Conn::Ended(err) = self.conn() {
+            if self.session.is_some() {
                 self.disconnect();
                 *self.hub.conn.lock().unwrap() = Conn::Ended(err.clone());
             }
@@ -488,15 +797,26 @@ impl ConsoleCastApp {
 
         // ffmpeg died while live (bad stream key, Facebook closed the stream…).
         if self.live {
-            let exited = self.stats.lock().unwrap().exited.clone();
+            let (exited, last_progress, started) = {
+                let s = self.stats.lock().unwrap();
+                (s.exited.clone(), s.last_progress, s.started)
+            };
+            let ps5_flowing = self.hub.incoming.lock().unwrap().last_frame.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            let stalled_since = last_progress.or(started).map(|t| t.elapsed()).unwrap_or_default();
             if let Some(Err(msg)) = exited {
                 self.hub.push_log("The Facebook ffmpeg exited with an error".into());
-                self.error = Some(friendly_live_error(&msg));
-                self.stop_live();
+                if key_rejected(&msg) {
+                    self.error = Some(friendly_live_error(&msg));
+                    self.stop_live();
+                } else {
+                    self.reconnect_live(friendly_live_error(&msg));
+                }
             } else if exited.is_some() {
                 self.hub.push_log("The Facebook ffmpeg exited".into());
-                self.error = Some("The Facebook stream ended unexpectedly. Press Go live to start again.".into());
-                self.stop_live();
+                self.reconnect_live("The Facebook stream ended unexpectedly. Press Go live to start again.".into());
+            } else if ps5_flowing && stalled_since > Duration::from_secs(12) {
+                self.hub.push_log(format!("No video went out for {} s", stalled_since.as_secs()));
+                self.reconnect_live("Facebook stopped accepting the stream. Check your internet connection, then press Go live.".into());
             }
         }
 
@@ -654,7 +974,7 @@ impl ConsoleCastApp {
     fn main_screen(&mut self, ui: &mut egui::Ui) {
         let conn = self.conn();
         if self.live {
-            let secs = self.stats.lock().unwrap().started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+            let secs = self.live_since.map(|s| s.elapsed().as_secs()).unwrap_or(0);
             let (health, good) = self.health();
             self.header(ui, "You're live", "", |ui| {
                 let (bg, dot) = match good {
@@ -729,14 +1049,34 @@ impl ConsoleCastApp {
     }
 
     fn health(&self) -> (String, Option<bool>) {
-        let s = self.stats.lock().unwrap();
-        let target = self.cfg.quality.upload_bitrate_kbps() as f32;
-        if s.frames == 0 {
+        let s = self.stats.lock().unwrap().clone();
+        let q = self.cfg.quality;
+        let target_kbps = q.upload_bitrate_kbps() as f32;
+        let target_fps = q.fps() as f32;
+        let (ps5_fps, ps5_alive, recent_loss) = {
+            let inc = self.hub.incoming.lock().unwrap();
+            let recent = |t: Option<Instant>, secs| t.is_some_and(|t| t.elapsed() < Duration::from_secs(secs));
+            (inc.fps, recent(inc.last_frame, 2), recent(inc.last_loss, 5))
+        };
+        let settled = s.started.is_some_and(|t| t.elapsed() > Duration::from_secs(5));
+        if self.ps5_lost_since.is_some() {
+            ("Reconnecting to the PS5… viewers see a reconnect card".into(), Some(false))
+        } else if self.last_reconnect.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
+            ("Reconnecting to Facebook…".into(), Some(false))
+        } else if s.frames == 0 {
             ("Starting the stream…".into(), None)
-        } else if s.speed > 0.0 && s.speed < 0.9 {
-            ("Struggling: PC or upload can't keep up".into(), Some(false))
-        } else if s.bitrate_kbps > 0.0 && s.bitrate_kbps < target * 0.6 {
-            ("Low bitrate: check your upload".into(), Some(false))
+        } else if !ps5_alive {
+            ("No video from the PS5".into(), Some(false))
+        } else if self.ps5_level > 0 {
+            let levels = q.ps5_levels();
+            let l = levels[self.ps5_level.min(levels.len() - 1)];
+            (format!("Lower quality ({}): weak PS5 connection", level_label(l)), Some(false))
+        } else if recent_loss || ps5_fps < target_fps * 0.75 {
+            ("Weak PS5 connection: use a cable or 5 GHz Wi-Fi".into(), Some(false))
+        } else if settled && s.upload_kbps < target_kbps * 0.6 {
+            ("Upload to Facebook is slow".into(), Some(false))
+        } else if settled && s.fps_now < target_fps * 0.85 {
+            ("Struggling: this PC can't keep up".into(), Some(false))
         } else {
             ("Stream health: Excellent".into(), Some(true))
         }
@@ -848,7 +1188,7 @@ impl ConsoleCastApp {
                 ui.label(RichText::new("Upload bitrate · last 60 s").size(12.0).strong().color(LABEL));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format!("Mbps · target {:.1}", target / 1000.0)).size(12.0).color(MUTED));
-                    ui.label(RichText::new(format!("{:.1}", stats.bitrate_kbps / 1000.0)).font(heading(18.0)).color(TEXT));
+                    ui.label(RichText::new(format!("{:.1}", stats.upload_kbps / 1000.0)).font(heading(18.0)).color(TEXT));
                 });
             });
             ui.add_space(10.0);
@@ -1034,8 +1374,8 @@ impl ConsoleCastApp {
             _ => "—".into(),
         };
         let cells = [
-            ("Output", format!("{oh}p · {:.0}", stats.out_fps)),
-            ("Bitrate", format!("{:.1} Mbps", stats.bitrate_kbps / 1000.0)),
+            ("Output", format!("{oh}p · {:.0}", stats.fps_now)),
+            ("Upload", format!("{:.1} Mbps", stats.upload_kbps / 1000.0)),
             ("From PS5", from_ps5),
             ("Dropped", format!("{} · {drop_pct:.1}%", stats.dropped)),
             ("Encoder", enc),
@@ -1587,9 +1927,15 @@ fn eye_icon(p: &egui::Painter, c: Pos2, color: Color32, slashed: bool) {
 }
 
 /// Turns ffmpeg's last error lines into something a streamer can act on.
+/// Facebook said no to the key itself: retrying won't help.
+fn key_rejected(ffmpeg_lines: &str) -> bool {
+    let l = ffmpeg_lines.to_lowercase();
+    l.contains("publish rejected") || l.contains("server error") || l.contains("operation not permitted")
+}
+
 fn friendly_live_error(ffmpeg_lines: &str) -> String {
     let l = ffmpeg_lines.to_lowercase();
-    let what = if l.contains("publish rejected") || l.contains("server error") || l.contains("operation not permitted") {
+    let what = if key_rejected(ffmpeg_lines) {
         "Facebook refused the stream key. Copy a fresh key from Facebook → Live Producer → Streaming software \
          (keys change for each live video unless you turn on \"Use persistent stream key\")."
     } else if l.contains("error opening output") || l.contains("connection reset") || l.contains("i/o error") {
@@ -1613,6 +1959,15 @@ fn hide_stream_key(line: &str) -> String {
         }
         None => line.to_string(),
     }
+}
+
+/// How long after each Remote Play connection the PS5's own
+/// "Remote Play connected" message is kept off the live stream.
+const PS5_MESSAGE_HIDE: Duration = Duration::from_secs(7);
+
+/// "1080p60 · 15 Mbps" for a `Quality::ps5_levels` entry.
+fn level_label((_, h, fps, kbps): (u32, u32, u32, u32)) -> String {
+    format!("{h}p{fps} · {} Mbps", kbps / 1000)
 }
 
 fn hms(secs: u64) -> String {
@@ -1652,9 +2007,12 @@ mod tests {
         let log: streamer::LogFn = { let h = hub.clone(); Arc::new(move |l| h.push_log(l)) };
         let pipe = Pipeline::start(&ffmpeg, &Mode::Preview, cfg.quality, Encoder::X264, (2, 48_000), preview.clone(), stats, log).unwrap();
         *hub.pipeline.lock().unwrap() = Some(pipe);
-        let q = cfg.quality;
-        let (width, height) = q.size();
-        let profile = VideoProfile { width, height, fps: q.fps(), bitrate_kbps: q.ps5_bitrate_kbps() };
+        // LB_LEVEL picks an automatic-quality level (0 = as chosen in the app).
+        let levels = cfg.quality.ps5_levels();
+        let level: usize = std::env::var("LB_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(levels.len() - 1);
+        let (width, height, fps, bitrate_kbps) = levels[level];
+        println!("asking the PS5 for {}", level_label(levels[level]));
+        let profile = VideoProfile { width, height, fps, bitrate_kbps };
         let session = Session::start(&cfg.ps5_ip, &pairing, account, &profile, hub.clone()).unwrap();
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
@@ -1682,5 +2040,154 @@ mod tests {
         println!("PS5 frames: {frames}, preview frames: {seq} in {secs:.1} s, preview size {PREVIEW_W}x{PREVIEW_H}");
         assert!(frames > 0, "no video from the PS5");
         assert!(seq > 0, "video arrived but never reached the preview");
+    }
+
+    /// Real PS5 → Live pipeline → a local RTMP receiver (never Facebook), with
+    /// one line of numbers per second, to see where frames go missing.
+    ///   cargo test --release real_ps5_live -- --ignored --nocapture
+    /// LB_SECS sets the length (default 60).
+    #[test]
+    #[ignore]
+    fn real_ps5_live_to_local_rtmp() {
+        config::migrate_from_livebridge();
+        let cfg = Config::load();
+        let pairing = cfg.pairing().expect("pair the PS5 in the app first");
+        let account = cfg.account_id().expect("account id");
+        let ffmpeg = streamer::find_ffmpeg(&cfg.ffmpeg_path).expect("ffmpeg");
+        let secs: u64 = std::env::var("LB_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let dir = std::env::temp_dir().join("consolecast-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let received = dir.join("ps5-live-received.flv");
+        let _ = std::fs::remove_file(&received);
+        let url = "rtmp://127.0.0.1:19351/rtmp/test-key";
+        let mut server = std::process::Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-listen", "1", "-i", url, "-c", "copy", "-f", "flv"])
+            .arg(&received)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+
+        let hub = Arc::new(Hub::new(egui::Context::default()));
+        let preview = Arc::new(Mutex::new(Preview::default()));
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let log: streamer::LogFn = { let h = hub.clone(); Arc::new(move |l| h.push_log(l)) };
+        let q = cfg.quality;
+        let encoder = streamer::detect_encoder(&ffmpeg);
+        let (width, height) = q.size();
+        let profile = VideoProfile { width, height, fps: q.fps(), bitrate_kbps: q.ps5_bitrate_kbps() };
+        let session = Session::start(&cfg.ps5_ip, &pairing, account, &profile, hub.clone()).unwrap();
+        // Wait for the audio format before starting ffmpeg, as the app does.
+        std::thread::sleep(Duration::from_secs(3));
+        let fmt = *hub.audio_fmt.lock().unwrap();
+        let pipe = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into() }, q, encoder, fmt, preview.clone(), stats.clone(), log).unwrap();
+        *hub.pipeline.lock().unwrap() = Some(pipe);
+        println!("quality {} encoder {encoder:?} audio {fmt:?}", q.label());
+
+        let start = Instant::now();
+        let mut last_idr = Instant::now() - Duration::from_secs(5);
+        let mut next_print = Instant::now() + Duration::from_secs(1);
+        let mut prev_frames = hub.frames_seen.load(Ordering::Relaxed);
+        let mut prev_out = 0u64;
+        let mut prev_seq = 0u64;
+        while start.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(50));
+            let waiting = hub.pipeline.lock().unwrap().as_ref().is_some_and(|p| p.waiting_for_keyframe());
+            if (hub.keyframe_needed.swap(false, Ordering::Relaxed) || waiting) && last_idr.elapsed() > Duration::from_secs(1) {
+                session.request_keyframe();
+                last_idr = Instant::now();
+            }
+            if matches!(*hub.conn.lock().unwrap(), Conn::Ended(_)) {
+                println!("session ended after {:.0} s", start.elapsed().as_secs_f32());
+                break;
+            }
+            if Instant::now() >= next_print {
+                next_print += Duration::from_secs(1);
+                let f = hub.frames_seen.load(Ordering::Relaxed);
+                let s = stats.lock().unwrap().clone();
+                let seq = preview.lock().unwrap().seq;
+                println!(
+                    "t={:>3}s ps5={:>3}/s lost={:>4} out={:>3}/s (ffmpeg fps {:>5.1} speed {:>4.2} drop {:>4}) preview={:>2}/s fell_behind={} discarded={} waiting={waiting}",
+                    start.elapsed().as_secs(),
+                    f - prev_frames,
+                    hub.frames_lost_total.load(Ordering::Relaxed),
+                    s.frames.saturating_sub(prev_out),
+                    s.out_fps,
+                    s.speed,
+                    s.dropped,
+                    seq - prev_seq,
+                    hub.fell_behind.load(Ordering::Relaxed),
+                    hub.discarded.load(Ordering::Relaxed),
+                );
+                prev_frames = f;
+                prev_out = s.frames;
+                prev_seq = seq;
+                if let Some(e) = s.exited {
+                    println!("ffmpeg exited: {e:?}");
+                    break;
+                }
+            }
+        }
+        drop(session);
+        hub.pipeline.lock().unwrap().take();
+        let _ = server.kill(); // it waits forever if ffmpeg never connected
+        let _ = server.wait();
+        for l in hub.log.lock().unwrap().iter().filter(|l| !l.contains("Video frame")) {
+            println!("{l}");
+        }
+    }
+
+    /// Drops a working Remote Play session and opens a new one the way the
+    /// app does while live (attempts 8 s apart), timing how long until video
+    /// is back:  cargo test --release real_ps5_reconnect -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_ps5_reconnects_after_session_drop() {
+        config::migrate_from_livebridge();
+        let cfg = Config::load();
+        let pairing = cfg.pairing().expect("pair the PS5 in the app first");
+        let account = cfg.account_id().expect("account id");
+        let q = cfg.quality;
+        let (width, height) = q.size();
+        let profile = VideoProfile { width, height, fps: q.fps(), bitrate_kbps: q.ps5_bitrate_kbps() };
+        let hub = Arc::new(Hub::new(egui::Context::default()));
+        let wait_video = |hub: &Arc<Hub>, secs: u64| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(secs) {
+                if hub.frames_seen.load(Ordering::Relaxed) > 30 {
+                    return true;
+                }
+                if matches!(*hub.conn.lock().unwrap(), Conn::Ended(_)) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        let first = Session::start(&cfg.ps5_ip, &pairing, account, &profile, hub.clone()).unwrap();
+        assert!(wait_video(&hub, 15), "no video from the first session");
+        println!("first session: video flowing");
+        let dropped = Instant::now();
+        std::thread::spawn(move || drop(first));
+        let mut attempts = 0;
+        let back = loop {
+            attempts += 1;
+            hub.frames_seen.store(0, Ordering::Relaxed);
+            *hub.conn.lock().unwrap() = Conn::Connecting;
+            let attempt_start = Instant::now();
+            let s = Session::start(&cfg.ps5_ip, &pairing, account, &profile, hub.clone()).unwrap();
+            if wait_video(&hub, 8) {
+                drop(s);
+                break Some(dropped.elapsed());
+            }
+            println!("attempt {attempts} failed: {:?}", match &*hub.conn.lock().unwrap() { Conn::Ended(e) => format!("{e:?}"), _ => "no video".into() });
+            std::thread::spawn(move || drop(s));
+            if attempts >= 10 {
+                break None;
+            }
+            let left = Duration::from_secs(8).saturating_sub(attempt_start.elapsed());
+            std::thread::sleep(left);
+        };
+        println!("video back after {back:?} ({attempts} attempts)");
+        assert!(back.is_some(), "couldn't reconnect to the PS5");
     }
 }

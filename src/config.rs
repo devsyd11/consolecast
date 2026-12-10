@@ -44,6 +44,16 @@ impl Quality {
             _ => 15_000,
         }
     }
+    /// Remote Play settings to fall back to when the PS5's connection is
+    /// weak: (width, height, fps, kbps), best first. Level 0 is the chosen
+    /// quality; each next level sends less data over the home network.
+    pub fn ps5_levels(self) -> &'static [(u32, u32, u32, u32)] {
+        match self {
+            Quality::P1080_60 => &[(1920, 1080, 60, 15_000), (1920, 1080, 60, 10_000), (1280, 720, 60, 6_000), (1280, 720, 30, 4_000)],
+            Quality::P1080_30 => &[(1920, 1080, 30, 15_000), (1920, 1080, 30, 8_000), (1280, 720, 30, 4_000)],
+            Quality::P720_60 => &[(1280, 720, 60, 10_000), (1280, 720, 60, 6_000), (1280, 720, 30, 4_000)],
+        }
+    }
     /// What we send to Facebook (their recommended range for each size).
     pub fn upload_bitrate_kbps(self) -> u32 {
         match self {
