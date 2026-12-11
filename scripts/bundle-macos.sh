@@ -52,6 +52,10 @@ cat >"$app/Contents/Info.plist" <<EOF
 	<key>NSAppSleepDisabled</key><true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>ConsoleCast connects to your PS5 on your home network with Remote Play.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>ConsoleCast puts your webcam, in a frame, over the game on your stream.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ConsoleCast mixes your microphone into the game audio on your stream.</string>
 </dict>
 </plist>
 EOF

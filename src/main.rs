@@ -3,15 +3,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod capture;
 mod chiaki;
 mod config;
 mod cpuid;
 mod discovery;
+mod frames;
 mod ffi;
 mod flv;
 mod h264;
 mod psn;
 mod streamer;
+mod studio;
 
 /// The app icon (Sample A), also used for the sidebar logo.
 pub const ICON_PNG: &[u8] = include_bytes!("../assets/consolecast-256.png");
