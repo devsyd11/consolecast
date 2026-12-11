@@ -2,7 +2,8 @@
 //! Visual design follows the "Modern redesign" row of the mockup canvas.
 
 use crate::chiaki::{self, LogLevel, Pairing, Session, SessionEvent, SessionSink, VideoProfile};
-use crate::config::{self, Config, Quality};
+use crate::config::{self, Config, Platform, Quality};
+use crate::discovery::{self, Found};
 use crate::h264;
 use crate::psn;
 use crate::streamer::{self, Encoder, Mode, Pipeline, Preview, Stats, PREVIEW_H, PREVIEW_W};
@@ -82,7 +83,52 @@ struct Incoming {
     fps: f32,
     window_start: Option<Instant>,
     window_frames: u32,
+    window_lost: u32,
+    /// Frames the PS5 lost on the network in the last ~1 s window.
+    lost_per_sec: f32,
+    /// Last time any frame was lost, for the health message.
+    last_loss: Option<Instant>,
     last_frame: Option<Instant>,
+}
+
+/// A live ffmpeg sending to one platform (`dest` indexes `cfg.destinations`).
+struct Output {
+    dest: usize,
+    name: &'static str,
+    pipe: Pipeline,
+}
+
+/// A wake-up in progress: the task finishes once the PS5 is ready.
+struct Waking {
+    console: usize,
+    since: Instant,
+    task: Task<()>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// What the Consoles screen shows for each PS5.
+#[derive(Clone, PartialEq)]
+enum ConsoleState {
+    Checking,
+    Ready(Option<String>),
+    Standby,
+    Offline,
+    Waking(u64),
+    Connecting,
+    Connected,
+}
+
+/// The UI's view of one platform while live.
+struct OutState {
+    dest: usize,
+    platform: Platform,
+    kbps: u32,
+    stats: Arc<Mutex<Stats>>,
+    /// Automatic reconnects in a row (reset after a healthy 90 s).
+    reconnects: u32,
+    last_reconnect: Option<Instant>,
+    /// Set when this platform stopped (by the user, or after giving up).
+    ended: Option<String>,
 }
 
 /// Shared between the UI thread and libchiaki's callback threads.
@@ -92,7 +138,10 @@ struct Hub {
     conn: Mutex<Conn>,
     nickname: Mutex<String>,
     incoming: Mutex<Incoming>,
+    /// The preview ffmpeg (always running while connected).
     pipeline: Mutex<Option<Pipeline>>,
+    /// One live ffmpeg per platform being streamed to.
+    outputs: Mutex<Vec<Output>>,
     audio_fmt: Mutex<(u32, u32)>,
     /// Peak audio level since the UI last looked (f32 bits, 0..1).
     audio_peak: AtomicU32,
@@ -105,6 +154,23 @@ struct Hub {
     param_sets: Mutex<Option<Vec<u8>>>,
     /// Frames received this session (for the first-frames diagnostics).
     frames_seen: AtomicU32,
+    /// Frames the PS5 reported lost on the network (Wi-Fi trouble).
+    frames_lost_total: AtomicU32,
+    /// Times ffmpeg's input queue was full, and frames thrown away waiting for a keyframe.
+    fell_behind: AtomicU32,
+    discarded: AtomicU32,
+    /// Which Remote Play session is current. Each session reports through a
+    /// `SessionTap` holding its number; reports from an older session (e.g.
+    /// its "ended" notice arriving after a reconnect) are ignored.
+    session_gen: AtomicU32,
+    /// Moments (at least 1 s apart) when the PS5 lost frames, last 60 s.
+    bad_moments: Mutex<VecDeque<Instant>>,
+    /// The PS5 draws "Remote Play connected" over its video for ~5 s after
+    /// each connection. Until this time, live pipelines get the reconnect
+    /// card instead of PS5 video, so viewers never see that message.
+    hide_until: Mutex<Option<Instant>>,
+    /// The "Reconnecting to the console" keyframe for this size, made once.
+    slate: Mutex<Option<((u32, u32), Arc<Vec<u8>>)>>,
     log_file: Mutex<Option<std::fs::File>>,
 }
 
@@ -119,7 +185,7 @@ impl Hub {
         drop(last);
         let n = self.idr_requests.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 5 || n % 30 == 0 {
-            self.push_log(format!("Asking the PS5 for a keyframe (request {n})"));
+            self.push_log(format!("Asking the console for a keyframe (request {n})"));
         }
         true
     }
@@ -140,6 +206,7 @@ impl Hub {
             nickname: Mutex::new(String::new()),
             incoming: Mutex::new(Incoming::default()),
             pipeline: Mutex::new(None),
+            outputs: Mutex::new(Vec::new()),
             audio_fmt: Mutex::new((2, 48_000)),
             audio_peak: AtomicU32::new(0),
             keyframe_needed: AtomicBool::new(false),
@@ -147,6 +214,13 @@ impl Hub {
             idr_requests: AtomicU32::new(0),
             param_sets: Mutex::new(None),
             frames_seen: AtomicU32::new(0),
+            frames_lost_total: AtomicU32::new(0),
+            fell_behind: AtomicU32::new(0),
+            discarded: AtomicU32::new(0),
+            session_gen: AtomicU32::new(0),
+            bad_moments: Mutex::new(VecDeque::new()),
+            hide_until: Mutex::new(None),
+            slate: Mutex::new(None),
             log_file: Mutex::new(log_file),
         }
     }
@@ -169,6 +243,65 @@ impl Hub {
     fn take_audio_peak(&self) -> f32 {
         f32::from_bits(self.audio_peak.swap(0, Ordering::Relaxed))
     }
+
+    /// Hands one PS5 frame to one ffmpeg, noting when it falls behind.
+    fn feed(&self, p: &Pipeline, name: &str, annexb: &[u8], n: u32, ps: Option<&[u8]>) {
+        let waiting = p.waiting_for_keyframe();
+        if !p.send_video(annexb, ps) {
+            self.keyframe_needed.store(true, Ordering::Relaxed);
+            let k = self.fell_behind.fetch_add(1, Ordering::Relaxed) + 1;
+            if k <= 5 || k % 20 == 0 {
+                self.push_log(format!("[{name}] ffmpeg fell behind (queue full, {k} times so far): skipping to the next keyframe"));
+            }
+        } else if waiting && p.waiting_for_keyframe() {
+            self.discarded.fetch_add(1, Ordering::Relaxed);
+        } else if waiting && !p.waiting_for_keyframe() {
+            self.push_log(format!("[{name}] Keyframe found at frame {n} ({}), video flowing to ffmpeg", h264::describe(annexb)));
+        }
+    }
+
+    /// Any ffmpeg (preview or live) still waiting for its first keyframe.
+    fn any_waiting(&self) -> bool {
+        self.pipeline.lock().unwrap().as_ref().is_some_and(|p| p.waiting_for_keyframe())
+            || self.outputs.lock().unwrap().iter().any(|o| o.pipe.waiting_for_keyframe())
+    }
+}
+
+/// A session's view of the hub: passes reports on only while that session
+/// is still the current one.
+struct SessionTap {
+    hub: Arc<Hub>,
+    id: u32,
+}
+
+impl SessionTap {
+    fn current(&self) -> bool {
+        self.hub.session_gen.load(Ordering::Relaxed) == self.id
+    }
+}
+
+impl SessionSink for SessionTap {
+    fn log(&self, level: LogLevel, msg: &str) {
+        self.hub.log(level, msg); // old sessions' shutdown lines are still useful
+    }
+    fn video(&self, annexb: &[u8], frames_lost: i32) -> bool {
+        self.current() && self.hub.video(annexb, frames_lost)
+    }
+    fn audio_format(&self, channels: u32, rate: u32) {
+        if self.current() {
+            self.hub.audio_format(channels, rate);
+        }
+    }
+    fn audio(&self, pcm: &[i16]) {
+        if self.current() {
+            self.hub.audio(pcm);
+        }
+    }
+    fn event(&self, event: SessionEvent) {
+        if self.current() {
+            self.hub.event(event);
+        }
+    }
 }
 
 impl SessionSink for Hub {
@@ -184,6 +317,9 @@ impl SessionSink for Hub {
     fn video(&self, annexb: &[u8], frames_lost: i32) -> bool {
         let now = Instant::now();
         let n = self.frames_seen.fetch_add(1, Ordering::Relaxed);
+        if frames_lost > 0 {
+            self.frames_lost_total.fetch_add(frames_lost as u32, Ordering::Relaxed);
+        }
         if n < 5 || (frames_lost > 0 && n < 600) {
             self.push_log(format!("Video frame {n}: {} bytes, {} (lost {frames_lost})", annexb.len(), h264::describe(annexb)));
         }
@@ -197,32 +333,44 @@ impl SessionSink for Hub {
             }
             inc.last_frame = Some(now);
             inc.window_frames += 1;
+            if frames_lost > 0 {
+                inc.window_lost += frames_lost as u32;
+                inc.last_loss = Some(now);
+                let mut b = self.bad_moments.lock().unwrap();
+                if b.back().is_none_or(|t| now.duration_since(*t) > Duration::from_secs(1)) {
+                    b.push_back(now);
+                }
+                while b.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
+                    b.pop_front();
+                }
+            }
             let start = *inc.window_start.get_or_insert(now);
             let el = now.duration_since(start).as_secs_f32();
             if el >= 1.0 {
                 inc.fps = inc.window_frames as f32 / el;
+                inc.lost_per_sec = inc.window_lost as f32 / el;
                 inc.window_frames = 0;
+                inc.window_lost = 0;
                 inc.window_start = Some(now);
             }
         }
-        let mut want_keyframe = false;
+        let ps = self.param_sets.lock().unwrap().clone();
         if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
-            let waiting = p.waiting_for_keyframe();
-            let ps = self.param_sets.lock().unwrap().clone();
-            if !p.send_video(annexb, ps.as_deref()) {
-                self.keyframe_needed.store(true, Ordering::Relaxed);
-            } else if waiting && !p.waiting_for_keyframe() {
-                self.push_log(format!("Keyframe found at frame {n} ({}), video flowing to ffmpeg", h264::describe(annexb)));
+            self.feed(p, "Preview", annexb, n, ps.as_deref());
+        }
+        // "Remote Play connected" is on screen: viewers get the card instead.
+        let hiding = self.hide_until.lock().unwrap().is_some_and(|t| now < t);
+        if !hiding {
+            for o in self.outputs.lock().unwrap().iter() {
+                self.feed(&o.pipe, o.name, annexb, n, ps.as_deref());
             }
-            want_keyframe = p.waiting_for_keyframe();
         }
         // Ask from this thread, not the UI's: macOS doesn't draw hidden
         // windows, so the UI loop can stall for many seconds while the window
         // is behind Live Producer - Facebook then got no video and ended the
         // stream.
-        want_keyframe && self.keyframe_request_due()
+        self.any_waiting() && self.keyframe_request_due()
     }
-
     fn audio_format(&self, channels: u32, rate: u32) {
         *self.audio_fmt.lock().unwrap() = (channels, rate);
     }
@@ -233,22 +381,23 @@ impl SessionSink for Hub {
         if peak > prev {
             self.audio_peak.store(peak.to_bits(), Ordering::Relaxed);
         }
-        if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
-            p.send_audio(pcm);
+        for o in self.outputs.lock().unwrap().iter() {
+            o.pipe.send_audio(pcm);
         }
     }
 
     fn event(&self, event: SessionEvent) {
         match event {
             SessionEvent::Connected => {
+                *self.hide_until.lock().unwrap() = Some(Instant::now() + PS5_MESSAGE_HIDE);
                 *self.conn.lock().unwrap() = Conn::Connected;
-                self.push_log("Connected to PS5".into());
+                self.push_log("Connected to the console".into());
             }
             SessionEvent::Nickname(n) => *self.nickname.lock().unwrap() = n,
             SessionEvent::LoginPinRequested => {
-                self.push_log("The PS5 asked for its console login PIN; turn that off on the PS5.".into());
+                self.push_log("The console asked for its login PIN; turn that off on the console.".into());
                 *self.conn.lock().unwrap() =
-                    Conn::Ended(Some("Your PS5 asks for a login passcode. Turn it off in the PS5's user settings and try again.".into()));
+                    Conn::Ended(Some("Your console asks for a login passcode. Turn it off in its user settings and try again.".into()));
             }
             SessionEvent::Quit { error, reason } => {
                 self.push_log(format!("Session ended: {reason}"));
@@ -263,6 +412,8 @@ impl SessionSink for Hub {
 enum Screen {
     Pairing,
     Main,
+    Destinations,
+    Consoles,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -278,6 +429,20 @@ pub struct ConsoleCastApp {
     screen: Screen,
     session: Option<Session>,
     live: bool,
+    /// When Go live was pressed; survives automatic reconnects.
+    live_since: Option<Instant>,
+    /// The platforms being streamed to while live.
+    outs: Vec<OutState>,
+    /// While live: when the PS5 video was lost, and when to try Remote Play again.
+    ps5_lost_since: Option<Instant>,
+    ps5_retry_at: Option<Instant>,
+    /// Automatic quality: index into `Quality::ps5_levels` (0 = as chosen).
+    ps5_level: usize,
+    level_changed: Instant,
+    /// Doubles the clean time needed before trying a higher level again,
+    /// each time a step up had to be undone quickly.
+    upgrade_backoff: u32,
+    stepped_up_last: bool,
     stop_requested: bool,
     preview: Arc<Mutex<Preview>>,
     preview_seq: u64,
@@ -285,12 +450,29 @@ pub struct ConsoleCastApp {
     preview_buf: Vec<u8>,
     texture: Option<egui::TextureHandle>,
     logo: Option<egui::TextureHandle>,
-    stats: Arc<Mutex<Stats>>,
     ffmpeg: Option<PathBuf>,
     encoder: Option<Task<Encoder>>,
     encoder_ready: Option<Result<Encoder, String>>,
-    fb_check: Option<Task<()>>,
-    fb_ok: Option<Result<(), String>>,
+    /// Can each switched-on destination's server be reached (by index)?
+    net_check: Option<Task<Vec<(usize, bool)>>>,
+    net_ok: Option<Vec<(usize, bool)>>,
+    /// The pairing screen is set up for a PS4 instead of a PS5.
+    pair_ps4: bool,
+    /// PS5s that answered the last network scan.
+    found: Vec<Found>,
+    scan_task: Option<Task<Vec<Found>>>,
+    last_scan: Option<Instant>,
+    scanned_once: bool,
+    /// Waking a PS5 from rest mode before connecting.
+    waking: Option<Waking>,
+    /// Console being renamed (index, new name) / asked to confirm removal.
+    renaming: Option<(usize, String)>,
+    confirm_remove: Option<usize>,
+    /// Destination being edited on the Destinations screen.
+    dest_sel: usize,
+    /// "Test connection" result on the Destinations screen.
+    dest_test: Option<Task<()>>,
+    dest_test_result: Option<(usize, Result<(), String>)>,
     show_key: bool,
     show_log: bool,
     error: Option<String>,
@@ -315,16 +497,9 @@ impl ConsoleCastApp {
         let hub = Arc::new(Hub::new(ctx.clone()));
         let ffmpeg = streamer::find_ffmpeg(&cfg.ffmpeg_path);
         let encoder = ffmpeg.clone().map(|f| spawn_task(&ctx, move || Ok(streamer::detect_encoder(&f))));
-        let fb_check = Some(spawn_task(&ctx, || {
-            use std::net::ToSocketAddrs;
-            let addr = ("live-api-s.facebook.com", 443)
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("no address"))?;
-            std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
-            Ok(())
-        }));
-        let screen = if cfg.pairing().is_some() && cfg.account_id().is_ok() { Screen::Main } else { Screen::Pairing };
+        let net_check = Some(check_servers(&ctx, &cfg));
+        // Opens on the list of paired PS5s, so the console is picked each time.
+        let screen = if cfg.console().is_some() && cfg.account_id().is_ok() { Screen::Consoles } else { Screen::Pairing };
         let account_input = cfg.psn_account_id.clone();
         ConsoleCastApp {
             cfg,
@@ -332,18 +507,36 @@ impl ConsoleCastApp {
             screen,
             session: None,
             live: false,
+            live_since: None,
+            outs: Vec::new(),
+            ps5_lost_since: None,
+            ps5_retry_at: None,
+            ps5_level: 0,
+            level_changed: Instant::now(),
+            upgrade_backoff: 0,
+            stepped_up_last: false,
             stop_requested: false,
             preview: Arc::new(Mutex::new(Preview::default())),
             preview_seq: 0,
             preview_buf: Vec::new(),
             texture: None,
             logo: None,
-            stats: Arc::new(Mutex::new(Stats::default())),
             ffmpeg,
             encoder,
             encoder_ready: None,
-            fb_check,
-            fb_ok: None,
+            net_check,
+            net_ok: None,
+            pair_ps4: false,
+            found: Vec::new(),
+            scan_task: None,
+            last_scan: None,
+            scanned_once: false,
+            waking: None,
+            renaming: None,
+            confirm_remove: None,
+            dest_sel: 0,
+            dest_test: None,
+            dest_test_result: None,
             show_key: false,
             show_log: false,
             error: None,
@@ -378,44 +571,69 @@ impl ConsoleCastApp {
 
     fn connect(&mut self) {
         self.error = None;
-        let (Some(pairing), Ok(account)) = (self.cfg.pairing(), self.cfg.account_id()) else {
+        if self.cfg.pairing().is_none() || self.cfg.account_id().is_err() {
             self.screen = Screen::Pairing;
             return;
-        };
+        }
         let Some(ffmpeg) = self.ffmpeg.clone() else {
             self.error = Some(streamer::FFMPEG_MISSING.into());
             return;
         };
-        *self.hub.incoming.lock().unwrap() = Incoming::default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if let Some(c) = self.cfg.consoles.get_mut(self.cfg.selected) {
+            c.last_used = now;
+        }
+        self.save();
+        self.ps5_level = 0;
+        self.upgrade_backoff = 0;
+        self.level_changed = Instant::now();
+        self.hub.bad_moments.lock().unwrap().clear();
+        // Preview pipeline first, so the first keyframe isn't missed.
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        match Pipeline::start(&ffmpeg, &Mode::Preview, self.cfg.quality, Encoder::X264, (2, 48_000), self.preview.clone(), stats, self.log_fn()) {
+            Ok(p) => *self.hub.pipeline.lock().unwrap() = Some(p),
+            Err(e) => self.hub.push_log(format!("preview: {e:#}")),
+        }
+        if !self.start_session() {
+            self.replace_pipeline(None);
+        }
+    }
+
+    /// Opens a Remote Play session to the saved PS5 (also used to reconnect
+    /// while live). On failure `hub.conn` is `Ended` with the reason.
+    fn start_session(&mut self) -> bool {
+        let (Some(pairing), Ok(account)) = (self.cfg.pairing(), self.cfg.account_id()) else {
+            return false;
+        };
+        // last_frame = now gives a new session a few seconds to send video.
+        *self.hub.incoming.lock().unwrap() = Incoming { last_frame: Some(Instant::now()), ..Default::default() };
         *self.hub.param_sets.lock().unwrap() = None;
         self.hub.frames_seen.store(0, Ordering::Relaxed);
         *self.hub.conn.lock().unwrap() = Conn::Connecting;
-        // Preview pipeline first, so the first keyframe isn't missed.
-        let stats = Arc::new(Mutex::new(Stats::default()));
-        match Pipeline::start(&ffmpeg, &Mode::Preview, self.cfg.quality, Encoder::X264, (2, 48_000), self.preview.clone(), stats.clone(), self.log_fn()) {
-            Ok(p) => {
-                *self.hub.pipeline.lock().unwrap() = Some(p);
-                self.stats = stats;
+        let levels = self.cfg.quality.ps5_levels();
+        let (width, height, fps, bitrate_kbps) = levels[self.ps5_level.min(levels.len() - 1)];
+        let profile = VideoProfile { width, height, fps, bitrate_kbps };
+        let host = self.cfg.host();
+        self.hub.push_log(format!("Connecting to {host} at {}…", level_label(levels[self.ps5_level.min(levels.len() - 1)])));
+        let id = self.hub.session_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let tap = Arc::new(SessionTap { hub: self.hub.clone(), id });
+        match Session::start(&host, &pairing, account, &profile, tap) {
+            Ok(s) => {
+                self.session = Some(s);
+                true
             }
-            Err(e) => self.hub.push_log(format!("preview: {e:#}")),
-        }
-        let q = self.cfg.quality;
-        let (width, height) = q.size();
-        let profile = VideoProfile { width, height, fps: q.fps(), bitrate_kbps: q.ps5_bitrate_kbps() };
-        let host = self.cfg.ps5_ip.clone();
-        self.hub.push_log(format!("Connecting to {host} at {}…", q.label()));
-        match Session::start(&host, &pairing, account, &profile, self.hub.clone()) {
-            Ok(s) => self.session = Some(s),
             Err(e) => {
                 *self.hub.conn.lock().unwrap() = Conn::Ended(Some(format!("{e:#}")));
-                self.replace_pipeline(None);
+                false
             }
         }
     }
 
     fn disconnect(&mut self) {
         self.live = false;
+        self.stop_outputs();
         self.replace_pipeline(None);
+        self.hub.session_gen.fetch_add(1, Ordering::Relaxed); // ignore the old session from now on
         if let Some(s) = self.session.take() {
             std::thread::spawn(move || drop(s)); // stopping joins threads; keep the UI responsive
         }
@@ -423,7 +641,7 @@ impl ConsoleCastApp {
         self.texture = None;
     }
 
-    /// Swaps the ffmpeg pipeline; the old one is shut down off the UI thread.
+    /// Swaps the preview ffmpeg; the old one is shut down off the UI thread.
     fn replace_pipeline(&self, new: Option<Pipeline>) {
         let old = std::mem::replace(&mut *self.hub.pipeline.lock().unwrap(), new);
         if let Some(old) = old {
@@ -434,51 +652,291 @@ impl ConsoleCastApp {
         }
     }
 
+    /// Stops every live ffmpeg (off the UI thread: each waits for ffmpeg).
+    fn stop_outputs(&mut self) {
+        let old = std::mem::take(&mut *self.hub.outputs.lock().unwrap());
+        for o in old {
+            std::thread::spawn(move || drop(o.pipe));
+        }
+        self.outs.clear();
+    }
+
+    /// Destinations that are switched on and have what they need.
+    fn chosen_destinations(&self) -> Vec<usize> {
+        self.cfg.destinations.iter().enumerate().filter(|(_, d)| d.enabled && d.ready()).map(|(i, _)| i).collect()
+    }
+
     fn go_live(&mut self) {
         self.error = None;
-        let (Some(ffmpeg), Some(Ok(encoder))) = (self.ffmpeg.clone(), self.encoder_ready.clone()) else {
-            self.error = Some("The video encoder isn't ready yet.".into());
+        let chosen = self.chosen_destinations();
+        if chosen.is_empty() {
+            self.error = Some("Turn on at least one destination with a stream key.".into());
             return;
-        };
-        let audio = *self.hub.audio_fmt.lock().unwrap();
-        let mode = Mode::facebook(&self.cfg.stream_key);
-        // Every ffmpeg gets its own Stats. They used to share one, so the
-        // preview ffmpeg exiting (it is replaced when going live) looked like
-        // the Facebook stream ending, and Go live stopped itself at once.
-        let stats = Arc::new(Mutex::new(Stats::default()));
-        match Pipeline::start(&ffmpeg, &mode, self.cfg.quality, encoder, audio, self.preview.clone(), stats.clone(), self.log_fn()) {
-            Ok(p) => {
-                self.stats = stats;
-                self.replace_pipeline(Some(p));
-                self.live = true;
-                self.stop_requested = false;
-                self.hub.push_log(format!("Going live with {}", encoder.label()));
+        }
+        self.stop_outputs();
+        let mut started = Vec::new();
+        let mut failed = Vec::new();
+        for dest in chosen {
+            match self.start_output(dest) {
+                Ok(()) => started.push(self.cfg.destinations[dest].platform.short()),
+                Err(e) => failed.push(format!("{}: {e}", self.cfg.destinations[dest].platform.short())),
             }
-            Err(e) => self.error = Some(format!("Couldn't start streaming: {e:#}")),
+        }
+        if started.is_empty() {
+            self.error = Some(format!("Couldn't start streaming. {}", failed.join(" · ")));
+            return;
+        }
+        if !failed.is_empty() {
+            self.error = Some(format!("Couldn't start {}", failed.join(" · ")));
+        }
+        self.live = true;
+        self.stop_requested = false;
+        self.live_since = Some(Instant::now());
+        self.ps5_lost_since = None;
+        self.ps5_retry_at = None;
+        self.hub.push_log(format!("Going live on {}", started.join(", ")));
+    }
+
+    /// Starts (or restarts) the live ffmpeg for one destination.
+    fn start_output(&mut self, dest: usize) -> Result<(), String> {
+        let (Some(ffmpeg), Some(Ok(encoder))) = (self.ffmpeg.clone(), self.encoder_ready.clone()) else {
+            return Err("the video encoder isn't ready yet".into());
+        };
+        let d = self.cfg.destinations[dest].clone();
+        let url = d.url().ok_or("no stream key")?;
+        let kbps = d.kbps(self.cfg.quality);
+        let audio = *self.hub.audio_fmt.lock().unwrap();
+        let name = d.platform.short();
+        // Every ffmpeg gets its own Stats (a shared one once made the
+        // preview's exit look like the live stream ending).
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let log: streamer::LogFn = {
+            let hub = self.hub.clone();
+            Arc::new(move |l| hub.push_log(format!("[{name}] {l}")))
+        };
+        let mode = Mode::Live { url, kbps };
+        let pipe = Pipeline::start(&ffmpeg, &mode, self.cfg.quality, encoder, audio, self.preview.clone(), stats.clone(), log)
+            .map_err(|e| format!("{e:#}"))?;
+        if let Some(card) = self.slate_now(&ffmpeg) {
+            pipe.set_slate(card);
+        }
+        {
+            let mut outs = self.hub.outputs.lock().unwrap();
+            if let Some(i) = outs.iter().position(|o| o.dest == dest) {
+                let old = outs.remove(i);
+                std::thread::spawn(move || drop(old.pipe));
+            }
+            outs.push(Output { dest, name, pipe });
+        }
+        match self.outs.iter_mut().find(|o| o.dest == dest) {
+            Some(o) => {
+                o.stats = stats;
+                o.ended = None;
+                o.kbps = kbps;
+            }
+            None => self.outs.push(OutState {
+                dest,
+                platform: d.platform,
+                kbps,
+                stats,
+                reconnects: 0,
+                last_reconnect: None,
+                ended: None,
+            }),
+        }
+        if let Some(s) = &self.session {
+            s.request_keyframe();
+        }
+        self.hub.push_log(format!("[{name}] streaming at {} Mbps with {}", kbps / 1000, encoder.label()));
+        Ok(())
+    }
+
+    /// The reconnect card if it's made; otherwise starts making it and
+    /// hands it to the live outputs when ready.
+    fn slate_now(&self, ffmpeg: &std::path::Path) -> Option<Arc<Vec<u8>>> {
+        let size = self.cfg.quality.size();
+        let cached = self.hub.slate.lock().unwrap().as_ref().filter(|(s, _)| *s == size).map(|(_, c)| c.clone());
+        if cached.is_some() {
+            return cached;
+        }
+        let (hub, ffmpeg) = (self.hub.clone(), ffmpeg.to_path_buf());
+        std::thread::spawn(move || match streamer::make_slate(&ffmpeg, size.0, size.1) {
+            Some(card) => {
+                let card = Arc::new(card);
+                *hub.slate.lock().unwrap() = Some((size, card.clone()));
+                for o in hub.outputs.lock().unwrap().iter() {
+                    o.pipe.set_slate(card.clone());
+                }
+            }
+            None => hub.push_log("Couldn't make the reconnect card; console dropouts will pause the stream".into()),
+        });
+        None
+    }
+
+    /// One platform's connection dropped or stalled: start a fresh ffmpeg on
+    /// the same stream key (the platform resumes the same live video), up to
+    /// 5 times in a row before that platform is ended with `why`.
+    fn reconnect_output(&mut self, idx: usize, why: String) {
+        let o = &mut self.outs[idx];
+        if o.last_reconnect.is_some_and(|t| t.elapsed() > Duration::from_secs(90)) {
+            o.reconnects = 0;
+        }
+        let (dest, name) = (o.dest, o.platform.short());
+        if o.reconnects >= 5 {
+            self.hub.push_log(format!("[{name}] giving up after {} reconnects", o.reconnects));
+            self.end_output(idx, why);
+            return;
+        }
+        o.reconnects += 1;
+        o.last_reconnect = Some(Instant::now());
+        self.hub.push_log(format!("[{name}] reconnecting (attempt {}): {}", o.reconnects, why.lines().next().unwrap_or("")));
+        if let Err(e) = self.start_output(dest) {
+            self.end_output(idx, format!("Couldn't reconnect: {e}"));
+        }
+    }
+
+    /// Stops one platform; the stream ends once no platform is left.
+    fn end_output(&mut self, idx: usize, why: String) {
+        let dest = self.outs[idx].dest;
+        let name = self.outs[idx].platform.short();
+        {
+            let mut outs = self.hub.outputs.lock().unwrap();
+            if let Some(i) = outs.iter().position(|o| o.dest == dest) {
+                let old = outs.remove(i);
+                std::thread::spawn(move || drop(old.pipe));
+            }
+        }
+        self.hub.push_log(format!("[{name}] stopped: {}", why.lines().next().unwrap_or("")));
+        self.outs[idx].ended = Some(why.clone());
+        if self.outs.iter().all(|o| o.ended.is_some()) {
+            let user_stopped = why == "Ended by you";
+            if !user_stopped {
+                self.error = Some(if self.outs.len() == 1 { why } else { "Every platform stopped. Press Go live to start again.".into() });
+            }
+            self.stop_live();
         }
     }
 
     fn stop_live(&mut self) {
         self.stop_requested = true;
         self.live = false;
-        let Some(ffmpeg) = self.ffmpeg.clone() else { return };
-        let stats = Arc::new(Mutex::new(Stats::default()));
-        let preview = Pipeline::start(&ffmpeg, &Mode::Preview, self.cfg.quality, Encoder::X264, (2, 48_000), self.preview.clone(), stats.clone(), self.log_fn()).ok();
-        if preview.is_some() {
-            self.stats = stats;
-        }
-        self.replace_pipeline(preview);
+        self.live_since = None;
+        self.ps5_lost_since = None;
+        self.ps5_retry_at = None;
+        self.stop_outputs();
         self.hub.push_log("Stream stopped".into());
     }
 
     // ------------------------------------------------------------ background
 
+    /// Automatic quality while live: repeated frame loss steps the PS5 down a
+    /// level (less data on a weak home network); a long clean stretch steps
+    /// it back up. Changing level reopens Remote Play (~5-10 s on the
+    /// reconnect card), so it only reacts to repeated trouble.
+    fn adapt_ps5_quality(&mut self) {
+        if self.ps5_lost_since.is_some() || !matches!(self.conn(), Conn::Connected) {
+            return;
+        }
+        let levels = self.cfg.quality.ps5_levels();
+        let since_change = self.level_changed.elapsed();
+        let recent_bad = {
+            let b = self.hub.bad_moments.lock().unwrap();
+            b.iter().filter(|t| t.elapsed() < Duration::from_secs(30)).count()
+        };
+        let clean_needed = Duration::from_secs(300 << self.upgrade_backoff.min(3)); // 5, 10, 20, 40 min
+        let last_bad = self.hub.bad_moments.lock().unwrap().back().copied();
+        let clean_for = last_bad.map_or(since_change, |t| t.elapsed().min(since_change));
+        let new_level = if recent_bad >= 3 && since_change > Duration::from_secs(20) && self.ps5_level + 1 < levels.len() {
+            // A step up that goes wrong within 2 min: wait longer before the next one.
+            if since_change < Duration::from_secs(120) && self.stepped_up_last {
+                self.upgrade_backoff += 1;
+            }
+            self.stepped_up_last = false;
+            self.ps5_level + 1
+        } else if self.ps5_level > 0 && clean_for > clean_needed {
+            self.stepped_up_last = true;
+            self.ps5_level - 1
+        } else {
+            return;
+        };
+        let (from, to) = (level_label(levels[self.ps5_level]), level_label(levels[new_level]));
+        self.hub.push_log(if new_level > self.ps5_level {
+            format!("Weak console connection ({recent_bad} glitches in 30 s): lowering quality {from} -> {to}")
+        } else {
+            format!("Console connection clean for {} min: raising quality {from} -> {to}", clean_for.as_secs() / 60)
+        });
+        self.ps5_level = new_level;
+        self.level_changed = Instant::now();
+        self.hub.bad_moments.lock().unwrap().clear();
+        // Reopen Remote Play at the new level through the reconnect path; the
+        // PS5 needs a few seconds before it accepts the new session.
+        self.hub.session_gen.fetch_add(1, Ordering::Relaxed);
+        if let Some(s) = self.session.take() {
+            std::thread::spawn(move || drop(s));
+        }
+        *self.hub.conn.lock().unwrap() = Conn::Ended(None);
+        self.ps5_lost_since = Some(Instant::now());
+        self.ps5_retry_at = Some(Instant::now() + Duration::from_secs(4));
+    }
+
+    fn watch_ps5(&mut self) {
+        let conn = self.conn();
+        let now = Instant::now();
+        let video_recent = self.hub.incoming.lock().unwrap().last_frame.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        let attempt_over = self.ps5_retry_at.is_none_or(|t| now >= t);
+        let dead = match conn {
+            Conn::Ended(_) | Conn::Idle => true,
+            Conn::Connected => !video_recent,
+            Conn::Connecting => self.ps5_lost_since.is_some() && attempt_over,
+        };
+        if !dead {
+            if matches!(conn, Conn::Connected) && video_recent {
+                if let Some(t) = self.ps5_lost_since.take() {
+                    self.hub.push_log(format!("Console back after {} s", t.elapsed().as_secs()));
+                    self.ps5_retry_at = None;
+                }
+            }
+            return;
+        }
+        let since = *self.ps5_lost_since.get_or_insert_with(|| {
+            self.hub.push_log(match &conn {
+                Conn::Ended(Some(r)) => format!("Console connection lost ({r}); reconnecting while staying live"),
+                _ => "No video from the console for 5 s; reconnecting while staying live".into(),
+            });
+            now
+        });
+        if since.elapsed() > Duration::from_secs(180) {
+            self.hub.push_log("Gave up reconnecting to the console after 3 minutes".into());
+            self.error = Some("Lost the connection to the console and couldn't get it back, so the stream was stopped. \
+                               A network cable on the console avoids most dropouts."
+                .into());
+            self.disconnect();
+            *self.hub.conn.lock().unwrap() = Conn::Ended(Some("Lost the connection to the console".into()));
+            return;
+        }
+        if attempt_over {
+            self.hub.session_gen.fetch_add(1, Ordering::Relaxed);
+            if let Some(s) = self.session.take() {
+                std::thread::spawn(move || drop(s));
+            }
+            // The PS5 refuses a new session for a few seconds after the old
+            // one ("already in use"), so attempts are 8 s apart.
+            self.ps5_retry_at = Some(now + Duration::from_secs(8));
+            self.hub.push_log("Reopening Remote Play…".into());
+            self.start_session();
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(r) = take_task(&mut self.encoder) {
             self.encoder_ready = Some(r);
         }
-        if let Some(r) = take_task(&mut self.fb_check) {
-            self.fb_ok = Some(r);
+        if let Some(r) = take_task(&mut self.net_check) {
+            self.net_ok = r.ok();
+        }
+        self.poll_consoles();
+        if let Some(r) = take_task(&mut self.dest_test) {
+            self.dest_test_result = Some((self.dest_sel, r));
         }
         if let Some(r) = take_task(&mut self.account_task) {
             match r {
@@ -495,8 +953,10 @@ impl ConsoleCastApp {
         if let Some(r) = take_task(&mut self.pair_task) {
             match r {
                 Ok(p) => {
-                    self.cfg.set_pairing(&p);
+                    let ip = self.cfg.ps5_ip.clone();
+                    self.cfg.add_console(&p, &ip);
                     self.save();
+                    self.last_scan = None;
                     self.pin.clear();
                     self.pair_msg = None;
                     self.screen = Screen::Main;
@@ -506,44 +966,70 @@ impl ConsoleCastApp {
         }
 
         // Session ended on its own (PS5 went to sleep, network dropped…).
-        if let Conn::Ended(err) = self.conn() {
-            if self.session.is_some() || self.live {
+        // While live, a lost PS5 (session ended, or no video for 5 s - the
+        // PS5 sometimes drops the connection without libchiaki noticing)
+        // doesn't end the stream: Facebook gets the reconnect card while
+        // Remote Play is reopened, for up to 3 minutes.
+        if self.live {
+            self.watch_ps5();
+            self.adapt_ps5_quality();
+        } else if let Conn::Ended(err) = self.conn() {
+            if self.session.is_some() {
                 self.disconnect();
                 *self.hub.conn.lock().unwrap() = Conn::Ended(err.clone());
             }
         }
 
-        // The PS5 stopped sending video but Remote Play never reported the
-        // session as ended (it keeps retrying a connection the PS5 dropped).
-        if matches!(self.conn(), Conn::Connected) {
+        // Not live: the console stopped sending video but Remote Play never
+        // reported the session as ended (it keeps retrying a connection the
+        // console dropped). While live, watch_ps5 reconnects instead.
+        if !self.live && matches!(self.conn(), Conn::Connected) {
             let last = self.hub.incoming.lock().unwrap().last_frame;
             if last.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
-                self.hub.push_log("No video from the PS5 for 10 seconds: treating the connection as lost".into());
+                self.hub.push_log("No video from the console for 10 seconds: treating the connection as lost".into());
                 *self.hub.conn.lock().unwrap() = Conn::Ended(Some(
-                    "The PS5 stopped sending video: the network connection to it dropped. \
-                     If your Mac or PS5 is on Wi-Fi, try a wired connection or 720p60, then connect again."
+                    "The console stopped sending video: the network connection to it dropped. \
+                     If your computer or console is on Wi-Fi, try a wired connection or 720p60, then connect again."
                         .into(),
                 ));
             }
         }
 
-        // ffmpeg died while live (bad stream key, Facebook closed the stream…).
+        // A platform's ffmpeg died or stalled (bad key, the platform closed
+        // the connection, upload stuck…): reconnect just that platform.
         if self.live {
-            let exited = self.stats.lock().unwrap().exited.clone();
-            if let Some(Err(msg)) = exited {
-                self.hub.push_log("The Facebook ffmpeg exited with an error".into());
-                self.error = Some(friendly_live_error(&msg));
-                self.stop_live();
-            } else if exited.is_some() {
-                self.hub.push_log("The Facebook ffmpeg exited".into());
-                self.error = Some("The Facebook stream ended unexpectedly. Press Go live to start again.".into());
-                self.stop_live();
+            let ps5_flowing = self.hub.incoming.lock().unwrap().last_frame.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            for idx in 0..self.outs.len() {
+                if self.outs[idx].ended.is_some() || !self.live {
+                    continue;
+                }
+                let (exited, last_progress, started) = {
+                    let s = self.outs[idx].stats.lock().unwrap();
+                    (s.exited.clone(), s.last_progress, s.started)
+                };
+                let platform = self.outs[idx].platform;
+                let name = platform.short();
+                let stalled_since = last_progress.or(started).map(|t| t.elapsed()).unwrap_or_default();
+                if let Some(Err(msg)) = exited {
+                    self.hub.push_log(format!("[{name}] ffmpeg exited with an error"));
+                    if key_rejected(&msg) {
+                        self.end_output(idx, friendly_live_error(platform, &msg));
+                    } else {
+                        self.reconnect_output(idx, friendly_live_error(platform, &msg));
+                    }
+                } else if exited.is_some() {
+                    self.hub.push_log(format!("[{name}] ffmpeg exited"));
+                    self.reconnect_output(idx, format!("The {name} stream ended unexpectedly."));
+                } else if ps5_flowing && stalled_since > Duration::from_secs(12) {
+                    self.hub.push_log(format!("[{name}] no video went out for {} s", stalled_since.as_secs()));
+                    self.reconnect_output(idx, format!("{name} stopped accepting the stream. Check your internet connection."));
+                }
             }
         }
 
-        let waiting = self.hub.pipeline.lock().unwrap().as_ref().is_some_and(|p| p.waiting_for_keyframe());
-        // Fallback for when no video is arriving to request it from.
-        if self.hub.keyframe_needed.swap(false, Ordering::Relaxed) || waiting {
+        // Fallback for when no video is arriving to request it from (the
+        // video thread asks on its own; see Hub::video).
+        if self.hub.keyframe_needed.swap(false, Ordering::Relaxed) || self.hub.any_waiting() {
             if let Some(s) = &self.session {
                 if self.hub.keyframe_request_due() {
                     s.request_keyframe();
@@ -578,16 +1064,26 @@ impl ConsoleCastApp {
             }
         }
 
-        if self.session.is_some() || self.encoder.is_some() || self.fb_check.is_some() {
+        if self.screen == Screen::Consoles || self.scan_task.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        if self.session.is_some() || self.encoder.is_some() || self.net_check.is_some() || self.dest_test.is_some() || self.live || self.waking.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 }
 
 impl eframe::App for ConsoleCastApp {
+    /// Runs before every frame, and on its own while the window is covered
+    /// or minimized (macOS doesn't redraw those, so `ui` stops being called).
+    /// Reconnecting to the console and the platforms must not wait for the
+    /// window to be looked at again.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll(&ctx);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
@@ -601,6 +1097,8 @@ impl eframe::App for ConsoleCastApp {
                 match self.screen {
                     Screen::Pairing => self.pairing_screen(ui),
                     Screen::Main => self.main_screen(ui),
+                    Screen::Destinations => self.destinations_screen(ui),
+                    Screen::Consoles => self.consoles_screen(ui),
                 }
             });
 
@@ -619,6 +1117,7 @@ impl eframe::App for ConsoleCastApp {
 
     fn on_exit(&mut self) {
         self.live = false;
+        self.stop_outputs();
         self.replace_pipeline(None);
         self.session.take();
     }
@@ -629,6 +1128,7 @@ impl eframe::App for ConsoleCastApp {
 #[derive(Clone, Copy)]
 enum Icon {
     Stream,
+    Globe,
     Gamepad,
     Log,
 }
@@ -648,10 +1148,10 @@ impl ConsoleCastApp {
         egui::Image::new((tex.id(), logo.size())).paint_at(ui, logo);
         ui.interact(logo, egui::Id::unique("lb-logo"), Sense::hover()).on_hover_text("ConsoleCast");
 
-        let busy = self.live || self.session.is_some();
         let items = [
             (Icon::Stream, "Stream", self.screen == Screen::Main),
-            (Icon::Gamepad, "Pair PS5", self.screen == Screen::Pairing),
+            (Icon::Globe, "Destinations", self.screen == Screen::Destinations),
+            (Icon::Gamepad, "Consoles", matches!(self.screen, Screen::Consoles | Screen::Pairing)),
             (Icon::Log, "Log", self.show_log),
         ];
         for (i, (icon, tip, active)) in items.into_iter().enumerate() {
@@ -668,7 +1168,8 @@ impl ConsoleCastApp {
             if resp.clicked() {
                 match icon {
                     Icon::Stream if self.cfg.pairing().is_some() => self.screen = Screen::Main,
-                    Icon::Gamepad if !busy => self.screen = Screen::Pairing,
+                    Icon::Globe => self.screen = Screen::Destinations,
+                    Icon::Gamepad => self.screen = if self.cfg.consoles.is_empty() { Screen::Pairing } else { Screen::Consoles },
                     Icon::Log => self.show_log = !self.show_log,
                     _ => {}
                 }
@@ -696,7 +1197,7 @@ impl ConsoleCastApp {
     fn main_screen(&mut self, ui: &mut egui::Ui) {
         let conn = self.conn();
         if self.live {
-            let secs = self.stats.lock().unwrap().started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+            let secs = self.live_since.map(|s| s.elapsed().as_secs()).unwrap_or(0);
             let (health, good) = self.health();
             self.header(ui, "You're live", "", |ui| {
                 let (bg, dot) = match good {
@@ -709,18 +1210,22 @@ impl ConsoleCastApp {
                 live_pill(ui, &format!("LIVE · {}", hms(secs)));
             });
         } else {
-            let ip = self.cfg.ps5_ip.clone();
+            let ip = self.cfg.console().map(|c| c.label().to_string()).unwrap_or_default();
             let mut disconnect = false;
-            self.header(ui, "Stream", "PS5 → Facebook Live", |ui| {
+            let names: Vec<&str> = self.chosen_destinations().iter().map(|&i| self.cfg.destinations[i].platform.short()).collect();
+            let model = self.cfg.console().map_or("Console", |c| c.model());
+            let subtitle = if names.is_empty() { format!("{model} → choose where to stream") } else { format!("{model} → {}", names.join(", ")) };
+            self.header(ui, "Stream", &subtitle, |ui| {
                 if matches!(conn, Conn::Connected | Conn::Connecting) && pill_button(ui, "Disconnect").clicked() {
                     disconnect = true;
                 }
                 let (text, dot) = match &conn {
-                    Conn::Idle => ("PS5 not connected".to_string(), DIM),
+                    Conn::Idle if self.waking.is_some() => (format!("Waking {ip}…"), WARN),
+                    Conn::Idle => ("Console not connected".to_string(), DIM),
                     Conn::Connecting => (format!("Connecting to {ip}…"), WARN),
-                    Conn::Connected => (format!("PS5 connected · {ip}"), OK_GREEN),
+                    Conn::Connected => (format!("Connected · {ip}"), OK_GREEN),
                     Conn::Ended(Some(_)) => ("Connection lost".to_string(), LIVE_RED),
-                    Conn::Ended(None) => ("PS5 disconnected".to_string(), DIM),
+                    Conn::Ended(None) => ("Console disconnected".to_string(), DIM),
                 };
                 status_pill(ui, &text, dot, PANEL);
             });
@@ -736,7 +1241,7 @@ impl ConsoleCastApp {
             ui.add_space(12.0);
         }
         if let Conn::Ended(Some(reason)) = &conn {
-            banner(ui, &format!("The PS5 connection ended: {reason}"), true);
+            banner(ui, &format!("The console connection ended: {reason}"), true);
             ui.add_space(12.0);
         }
 
@@ -745,7 +1250,12 @@ impl ConsoleCastApp {
         let right = Rect::from_min_max(Pos2::new(avail.right() - ASIDE_W, avail.top()), avail.max);
 
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::LEFT)));
-        self.preview_area(&mut lui, left.width());
+        // 16:9 at full width, unless that would push the cards below off
+        // the window (a maximized window is wider than it is tall).
+        let below = if self.live { 112.0 } else { 108.0 };
+        let max_h = (left.height() - 16.0 - below).max(180.0);
+        let preview_h = (left.width() * 9.0 / 16.0).min(max_h);
+        self.preview_area(&mut lui, left.width(), preview_h);
         lui.add_space(16.0);
         if self.live {
             self.bitrate_chart(&mut lui);
@@ -771,21 +1281,46 @@ impl ConsoleCastApp {
     }
 
     fn health(&self) -> (String, Option<bool>) {
-        let s = self.stats.lock().unwrap();
-        let target = self.cfg.quality.upload_bitrate_kbps() as f32;
-        if s.frames == 0 {
+        let q = self.cfg.quality;
+        let target_fps = q.fps() as f32;
+        let (ps5_fps, ps5_alive, recent_loss) = {
+            let inc = self.hub.incoming.lock().unwrap();
+            let recent = |t: Option<Instant>, secs| t.is_some_and(|t| t.elapsed() < Duration::from_secs(secs));
+            (inc.fps, recent(inc.last_frame, 2), recent(inc.last_loss, 5))
+        };
+        let live: Vec<(&OutState, Stats)> = self.outs.iter().filter(|o| o.ended.is_none()).map(|o| (o, o.stats.lock().unwrap().clone())).collect();
+        let names = |f: &dyn Fn(&OutState, &Stats) -> bool| -> Option<String> {
+            let n: Vec<&str> = live.iter().filter(|(o, s)| f(o, s)).map(|(o, _)| o.platform.short()).collect();
+            (!n.is_empty()).then(|| n.join(" and "))
+        };
+        let settled = |s: &Stats| s.started.is_some_and(|t| t.elapsed() > Duration::from_secs(5));
+        if self.ps5_lost_since.is_some() {
+            ("Reconnecting to the console… viewers see a reconnect card".into(), Some(false))
+        } else if let Some(n) = names(&|o, _| o.last_reconnect.is_some_and(|t| t.elapsed() < Duration::from_secs(15))) {
+            (format!("Reconnecting to {n}…"), Some(false))
+        } else if live.iter().all(|(_, s)| s.frames == 0) {
             ("Starting the stream…".into(), None)
-        } else if s.speed > 0.0 && s.speed < 0.9 {
-            ("Struggling: PC or upload can't keep up".into(), Some(false))
-        } else if s.bitrate_kbps > 0.0 && s.bitrate_kbps < target * 0.6 {
-            ("Low bitrate: check your upload".into(), Some(false))
+        } else if !ps5_alive {
+            ("No video from the console".into(), Some(false))
+        } else if self.ps5_level > 0 {
+            let levels = q.ps5_levels();
+            let l = levels[self.ps5_level.min(levels.len() - 1)];
+            (format!("Lower quality ({}): weak console connection", level_label(l)), Some(false))
+        } else if recent_loss || ps5_fps < target_fps * 0.75 {
+            ("Weak console connection: use a cable or 5 GHz Wi-Fi".into(), Some(false))
+        } else if let Some(n) = names(&|o, s| settled(s) && s.upload_kbps < o.kbps as f32 * 0.6) {
+            (format!("Upload to {n} is slow"), Some(false))
+        } else if names(&|_, s| settled(s) && s.fps_now < target_fps * 0.85).is_some() {
+            ("Struggling: this computer can't keep up".into(), Some(false))
+        } else if let Some(o) = self.outs.iter().find(|o| o.ended.is_some()) {
+            (format!("{} stopped · live on {} of {}", o.platform.short(), live.len(), self.outs.len()), Some(false))
         } else {
             ("Stream health: Excellent".into(), Some(true))
         }
     }
 
-    fn preview_area(&mut self, ui: &mut egui::Ui, w: f32) {
-        let size = Vec2::new(w, w * 9.0 / 16.0);
+    fn preview_area(&mut self, ui: &mut egui::Ui, w: f32, h: f32) {
+        let size = Vec2::new(w, h);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let painter = ui.painter_at(rect.expand(6.0));
         let radius = 20.0;
@@ -795,14 +1330,24 @@ impl ConsoleCastApp {
         painter.rect_filled(rect, radius, Color32::from_rgb(0x11, 0x13, 0x18));
         let has_video = self.texture.is_some() && self.session.is_some();
         if let (true, Some(t)) = (has_video, &self.texture) {
-            egui::Image::new((t.id(), rect.size()))
-                .corner_radius(radius as u8)
-                .paint_at(ui, rect);
+            // The picture keeps its 16:9 shape, centred (black bars on the
+            // sides when the frame is wider than 16:9).
+            let pic = Rect::from_center_size(rect.center(), Vec2::new(rect.width().min(rect.height() * 16.0 / 9.0), rect.height().min(rect.width() * 9.0 / 16.0)));
+            let full = (pic.width() - rect.width()).abs() < 1.0;
+            egui::Image::new((t.id(), pic.size()))
+                .corner_radius(if full { radius as u8 } else { 0 })
+                .paint_at(ui, pic);
         } else {
+            let waking = self.waking.as_ref().map(|w| (self.cfg.consoles.get(w.console).map(|c| c.label().to_string()).unwrap_or_default(), w.since.elapsed().as_secs()));
+            let (wake_title, wake_sub) = match &waking {
+                Some((name, secs)) => (format!("Waking {name}…"), format!("{secs} s · this usually takes 15–30 seconds")),
+                None => (String::new(), String::new()),
+            };
             let (title, sub) = match self.conn() {
-                Conn::Connecting => ("Connecting to your PS5…", "This usually takes a few seconds"),
-                Conn::Connected => ("Waiting for video…", "Asking the PS5 for a keyframe"),
-                _ => ("PS5 not connected", "Press Connect PS5 to see your game here"),
+                _ if waking.is_some() => (wake_title.as_str(), wake_sub.as_str()),
+                Conn::Connecting => ("Connecting to your console…", "This usually takes a few seconds"),
+                Conn::Connected => ("Waiting for video…", "Asking the console for a keyframe"),
+                _ => ("Console not connected", "Press Connect to see your game here"),
             };
             let c = rect.center();
             painter.circle_filled(c - Vec2::new(0.0, 34.0), 34.0, RAISED);
@@ -833,7 +1378,7 @@ impl ConsoleCastApp {
         if has_video || self.live {
             let bar = Rect::from_min_max(rect.left_bottom() + Vec2::new(16.0, -56.0), rect.right_bottom() + Vec2::new(-16.0, -16.0));
             painter.rect_filled(bar, 14.0, scrim);
-            let msg = if self.live { "This is what your viewers see on Facebook." } else { "Not live yet. Only you can see this preview." };
+            let msg = if self.live { "This is what your viewers see." } else { "Not live yet. Only you can see this preview." };
             painter.text(bar.left_center() + Vec2::new(14.0, 0.0), Align2::LEFT_CENTER, msg, FontId::proportional(13.0), LABEL);
             for (i, v) in self.meter.iter().enumerate() {
                 let h = (v.clamp(0.0, 1.0) * 16.0).max(2.0);
@@ -859,9 +1404,18 @@ impl ConsoleCastApp {
             None => ("Checking…".into(), String::new()),
         };
         let cards = [
-            ("From PS5", ps5, format!("{} Mbps requested", q.ps5_bitrate_kbps() / 1000)),
+            ("From console", ps5, format!("{} Mbps requested", q.ps5_bitrate_kbps() / 1000)),
             ("Encoder", enc, enc_hint),
-            ("To Facebook", format!("{} Mbps", q.upload_bitrate_kbps() as f32 / 1000.0), "Keyframe every 2 s".into()),
+            {
+                let chosen = self.chosen_destinations();
+                let total: u32 = chosen.iter().map(|&i| self.cfg.destinations[i].kbps(q)).sum();
+                let hint = match chosen.len() {
+                    0 => "No destination on".to_string(),
+                    1 => format!("To {}", self.cfg.destinations[chosen[0]].platform.short()),
+                    n => format!("{n} platforms in total"),
+                };
+                ("Upload", format!("{} Mbps", total as f32 / 1000.0), hint)
+            },
             ("Audio", "AAC".into(), "160 kbps · stereo".into()),
         ];
         let cw = (w - 36.0) / 4.0;
@@ -882,26 +1436,39 @@ impl ConsoleCastApp {
     }
 
     fn bitrate_chart(&self, ui: &mut egui::Ui) {
-        let stats = self.stats.lock().unwrap().clone();
-        let target = self.cfg.quality.upload_bitrate_kbps() as f32;
+        let mut now_kbps = 0.0;
+        let mut target = 0.0;
+        let mut history = vec![0.0f32; 60];
+        let mut filled = 0;
+        for o in self.outs.iter().filter(|o| o.ended.is_none()) {
+            let s = o.stats.lock().unwrap();
+            now_kbps += s.upload_kbps;
+            target += o.kbps as f32;
+            filled = filled.max(s.bitrate_history.len().min(60));
+            for (i, v) in s.bitrate_history.iter().rev().take(60).enumerate() {
+                history[59 - i] += v;
+            }
+        }
+        let history = &history[60 - filled..];
+        let target: f32 = target.max(1.0);
         egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(16).inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Upload bitrate · last 60 s").size(12.0).strong().color(LABEL));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format!("Mbps · target {:.1}", target / 1000.0)).size(12.0).color(MUTED));
-                    ui.label(RichText::new(format!("{:.1}", stats.bitrate_kbps / 1000.0)).font(heading(18.0)).color(TEXT));
+                    ui.label(RichText::new(format!("{:.1}", now_kbps / 1000.0)).font(heading(18.0)).color(TEXT));
                 });
             });
             ui.add_space(10.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
             let n = 60usize;
             let bw = rect.width() / n as f32;
-            let pad = n - stats.bitrate_history.len().min(n);
+            let pad = n - history.len();
             for i in 0..n {
                 let x = rect.left() + i as f32 * bw;
                 let (h, color) = if i >= pad {
-                    let v = stats.bitrate_history[i - pad];
+                    let v = history[i - pad];
                     ((v / (target * 1.4)).clamp(0.04, 1.0) * rect.height(), ACCENT)
                 } else {
                     (3.0, RAISED)
@@ -919,12 +1486,12 @@ impl ConsoleCastApp {
         let want_fps = self.cfg.quality.fps() as f32;
         let video = match (&conn, inc.size) {
             (Conn::Connected, Some((w, h))) if w == qw && h == qh && inc.fps >= want_fps * 0.85 => {
-                (Check::Ok, format!("PS5 sending {w}×{h} at {:.0} fps", inc.fps))
+                (Check::Ok, format!("Console sending {w}×{h} at {:.0} fps", inc.fps))
             }
-            (Conn::Connected, Some((w, h))) if w == qw && h == qh => (Check::Wait, format!("PS5 sending {w}×{h}, measuring fps…")),
-            (Conn::Connected, Some((w, h))) => (Check::Warn, format!("PS5 only sending {w}×{h}")),
-            (Conn::Connected, None) => (Check::Wait, "Waiting for the PS5's video…".into()),
-            _ => (Check::Wait, format!("Connect to check PS5 sends {qh}p")),
+            (Conn::Connected, Some((w, h))) if w == qw && h == qh => (Check::Wait, format!("Console sending {w}×{h}, measuring fps…")),
+            (Conn::Connected, Some((w, h))) => (Check::Warn, format!("Console only sending {w}×{h}")),
+            (Conn::Connected, None) => (Check::Wait, "Waiting for the console's video…".into()),
+            _ => (Check::Wait, format!("Connect to check the console sends {qh}p")),
         };
         drop(inc);
         let enc = match (&self.ffmpeg, &self.encoder_ready) {
@@ -933,17 +1500,26 @@ impl ConsoleCastApp {
             (_, Some(Err(e))) => (Check::Warn, format!("Encoder problem: {e}")),
             _ => (Check::Wait, "Checking the video encoder…".into()),
         };
-        let fb = match &self.fb_ok {
-            Some(Ok(())) => (Check::Ok, "Facebook server reachable".to_string()),
-            Some(Err(_)) => (Check::Warn, "Can't reach Facebook's live server".to_string()),
-            None => (Check::Wait, "Checking Facebook's live server…".into()),
+        let chosen = self.chosen_destinations();
+        let unreachable: Vec<&str> = match &self.net_ok {
+            Some(r) => r.iter().filter(|(i, ok)| !ok && chosen.contains(i)).map(|(i, _)| self.cfg.destinations[*i].platform.short()).collect(),
+            None => Vec::new(),
         };
-        let key = if self.cfg.stream_key.trim().is_empty() {
-            (Check::Warn, "Add your Facebook stream key".to_string())
+        let net = if chosen.is_empty() {
+            (Check::Wait, "Servers are checked once a destination is on".to_string())
+        } else if self.net_ok.is_none() || self.net_check.is_some() {
+            (Check::Wait, "Checking the live servers…".to_string())
+        } else if !unreachable.is_empty() {
+            (Check::Warn, format!("Can't reach {}'s server", unreachable.join(", ")))
         } else {
-            (Check::Ok, "Stream key added".to_string())
+            (Check::Ok, "Live servers reachable".to_string())
         };
-        vec![video, enc, fb, key]
+        let dest = match chosen.len() {
+            0 => (Check::Warn, "Turn on a destination with a stream key".to_string()),
+            1 => (Check::Ok, format!("Going live on {}", self.cfg.destinations[chosen[0]].platform.short())),
+            n => (Check::Ok, format!("Going live on {n} platforms")),
+        };
+        vec![video, enc, net, dest]
     }
 
     fn ready_panel(&mut self, ui: &mut egui::Ui) {
@@ -955,44 +1531,65 @@ impl ConsoleCastApp {
 
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.label(RichText::new("Go live").font(heading(20.0)).color(TEXT));
-        let sub = if ok == checks.len() { "Everything checks out. You're ready." } else if connected { "Almost there. Finish the checks below." } else { "Connect your PS5 to get started." };
+        let sub = if ok == checks.len() { "Everything checks out. You're ready." } else if connected { "Almost there. Finish the checks below." } else { "Connect your console to get started." };
         ui.label(RichText::new(sub).size(13.0).color(MUTED));
         ui.add_space(14.0);
 
-        if !busy {
-            field_label(ui, "PS5 IP address");
-            let r = ui.add(field(&mut self.cfg.ps5_ip, "192.168.1.24").desired_width(f32::INFINITY));
-            if r.lost_focus() {
-                self.save();
-            }
-            ui.add_space(12.0);
-        }
+        self.console_card(ui, busy);
+        ui.add_space(12.0);
 
-        field_label(ui, "Facebook stream key");
-        egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, FIELD_BORDER)).corner_radius(12).inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let edit = egui::TextEdit::singleline(&mut self.cfg.stream_key)
-                    .hint_text("FB-…")
-                    .password(!self.show_key)
-                    .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::symmetric(10, 10))
-                    .font(FontId::proportional(14.0))
-                    .desired_width(ui.available_width() - 40.0);
-                if ui.add(edit).changed() {
-                    self.save();
-                }
-                let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-                let resp = resp.on_hover_text(if self.show_key { "Hide key" } else { "Show key" });
-                if resp.hovered() {
-                    ui.painter().rect_filled(r, 8.0, RAISED);
-                }
-                eye_icon(ui.painter(), r.center(), MUTED, !self.show_key);
-                if resp.clicked() {
-                    self.show_key = !self.show_key;
+        ui.horizontal(|ui| {
+            field_label(ui, "Go live on");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if link_button(ui, "Manage").clicked() {
+                    self.screen = Screen::Destinations;
                 }
             });
         });
-        ui.label(RichText::new("Facebook → Live Producer → Streaming software").size(12.0).color(DIM));
+        let mut changed = false;
+        let mut open = None;
+        // Set-up platforms get a row with a switch; the rest share one
+        // "Add" line, so the panel stays short.
+        let missing: Vec<&str> = self.cfg.destinations.iter().filter(|d| !d.ready()).map(|d| d.platform.short()).collect();
+        egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(14).inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for d in self.cfg.destinations.iter_mut().filter(|d| d.ready()) {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(32.0);
+                    badge(ui, d.platform, 20.0);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(d.platform.short()).size(14.0).color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if switch(ui, &mut d.enabled, true).changed() {
+                            changed = true;
+                        }
+                    });
+                });
+            }
+            if !missing.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(32.0);
+                    let r = link_button(ui, "+ Add a platform");
+                    ui.add(egui::Label::new(RichText::new(missing.join(", ")).size(12.0).color(DIM)).truncate());
+                    if r.clicked() {
+                        open = self.cfg.destinations.iter().position(|d| !d.ready());
+                    }
+                });
+            }
+        });
+        if changed {
+            self.save();
+            self.recheck_servers();
+        }
+        if let Some(i) = open {
+            self.dest_sel = i;
+            self.screen = Screen::Destinations;
+        }
+        let total: u32 = self.chosen_destinations().iter().map(|&i| self.cfg.destinations[i].kbps(self.cfg.quality)).sum();
+        if total > 0 {
+            ui.label(RichText::new(format!("{:.1} Mbps upload in total", total as f32 / 1000.0)).size(12.0).color(DIM));
+        }
         ui.add_space(12.0);
 
         field_label(ui, "Quality");
@@ -1006,9 +1603,9 @@ impl ConsoleCastApp {
             "Disconnect to change quality."
         } else {
             match self.cfg.quality {
-                Quality::P1080_60 => "8 Mbps upload · best for fast games",
-                Quality::P1080_30 => "6 Mbps upload · for slower connections",
-                Quality::P720_60 => "4.5 Mbps upload · smooth on weak upload",
+                Quality::P1080_60 => "8 Mbps per platform · best for fast games",
+                Quality::P1080_30 => "6 Mbps per platform · for slower connections",
+                Quality::P720_60 => "4.5 Mbps per platform · smooth on weak upload",
             }
         };
         ui.label(RichText::new(hint).size(12.0).color(DIM));
@@ -1040,8 +1637,13 @@ impl ConsoleCastApp {
             let size = Vec2::new(ui.available_width(), 54.0);
             match conn {
                 Conn::Connected => {
-                    let can = !self.cfg.stream_key.trim().is_empty() && matches!(self.encoder_ready, Some(Ok(_)));
-                    if big_button(ui, size, "Go live", ACCENT, BG, Some(LIVE_RED), can).clicked() {
+                    let chosen = self.chosen_destinations();
+                    let can = !chosen.is_empty() && matches!(self.encoder_ready, Some(Ok(_)));
+                    let label = match chosen.len() {
+                        0 | 1 => "Go live".to_string(),
+                        n => format!("Go live on {n} platforms"),
+                    };
+                    if big_button(ui, size, &label, ACCENT, BG, Some(LIVE_RED), can).clicked() {
                         self.go_live();
                     }
                 }
@@ -1050,11 +1652,19 @@ impl ConsoleCastApp {
                         self.disconnect();
                     }
                 }
+                _ if self.waking.is_some() => {
+                    if big_button(ui, size, "Cancel", RAISED, LABEL, None, true).clicked() {
+                        self.cancel_wake();
+                    }
+                }
                 _ => {
-                    let can = !self.cfg.ps5_ip.trim().is_empty();
-                    if big_button(ui, size, "Connect PS5", ACCENT, BG, None, can).clicked() {
-                        self.save();
-                        self.connect();
+                    let sel = self.cfg.selected;
+                    let can = self.cfg.console().is_some();
+                    let asleep = self.console_state(sel) == ConsoleState::Standby;
+                    let model = self.cfg.console().map_or("console", |c| c.model());
+                    let label = if asleep { "Wake & connect".to_string() } else { format!("Connect {model}") };
+                    if big_button(ui, size, &label, ACCENT, BG, None, can).clicked() {
+                        self.connect_console(sel);
                     }
                 }
             }
@@ -1062,38 +1672,87 @@ impl ConsoleCastApp {
     }
 
     fn live_panel(&mut self, ui: &mut egui::Ui) {
-        let stats = self.stats.lock().unwrap().clone();
-        ui.label(RichText::new("Stream stats").font(heading(20.0)).color(TEXT));
-        ui.add_space(12.0);
+        ui.label(RichText::new("Platforms").font(heading(20.0)).color(TEXT));
+        ui.add_space(10.0);
+        let mut end = None;
+        let mut restart = None;
+        for (idx, o) in self.outs.iter().enumerate() {
+            let s = o.stats.lock().unwrap().clone();
+            let reconnecting = o.last_reconnect.is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+            let (status, dot) = match &o.ended {
+                Some(why) => (why.lines().next().unwrap_or("Ended").to_string(), DIM),
+                None if reconnecting => (format!("Reconnecting · attempt {} of 5", o.reconnects), WARN),
+                None if s.frames == 0 => ("Starting…".to_string(), WARN),
+                None => (format!("Live · {:.1} Mbps · {:.0} fps", s.upload_kbps / 1000.0, s.fps_now), OK_GREEN),
+            };
+            egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(14).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    badge(ui, o.platform, 30.0);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(ui.available_width() - 80.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(o.platform.short()).size(14.0).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.5, dot);
+                            ui.add(egui::Label::new(RichText::new(&status).size(12.0).color(MUTED)).truncate());
+                        });
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if o.ended.is_some() {
+                            if pill_button(ui, "Restart").clicked() {
+                                restart = Some(idx);
+                            }
+                        } else if pill_button(ui, "End").clicked() {
+                            end = Some(idx);
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(i) = end {
+            self.end_output(i, "Ended by you".into());
+        }
+        if let Some(i) = restart {
+            let dest = self.outs[i].dest;
+            self.outs[i].reconnects = 0;
+            self.outs[i].last_reconnect = None;
+            if let Err(e) = self.start_output(dest) {
+                self.error = Some(format!("Couldn't restart {}: {e}", self.outs[i].platform.short()));
+            }
+        }
+        if !self.live {
+            return;
+        }
 
+        ui.add_space(8.0);
         let inc = self.hub.incoming.lock().unwrap();
         let from_ps5 = inc.size.map(|(_, h)| format!("{h}p · {:.0}", inc.fps)).unwrap_or("—".into());
         drop(inc);
-        let (_, oh) = self.cfg.quality.size();
-        let drop_pct = if stats.frames > 0 { stats.dropped as f32 * 100.0 / stats.frames as f32 } else { 0.0 };
+        let (frames, dropped) = self.outs.iter().filter(|o| o.ended.is_none()).fold((0u64, 0u64), |(f, d), o| {
+            let s = o.stats.lock().unwrap();
+            (f + s.frames as u64, d + s.dropped as u64)
+        });
+        let drop_pct = if frames > 0 { dropped as f32 * 100.0 / frames as f32 } else { 0.0 };
         let enc = match &self.encoder_ready {
             Some(Ok(e)) => e.label().split(" · ").next().unwrap_or("—").to_string(),
             _ => "—".into(),
         };
-        let cells = [
-            ("Output", format!("{oh}p · {:.0}", stats.out_fps)),
-            ("Bitrate", format!("{:.1} Mbps", stats.bitrate_kbps / 1000.0)),
-            ("From PS5", from_ps5),
-            ("Dropped", format!("{} · {drop_pct:.1}%", stats.dropped)),
-            ("Encoder", enc),
-            ("Audio", "AAC 160k".into()),
-        ];
+        let cells = [("From console", from_ps5), ("Dropped", format!("{dropped} · {drop_pct:.1}%")), ("Encoder", enc), ("Audio", "AAC 160k".into())];
         let cw = (ui.available_width() - 10.0) / 2.0;
         for pair in cells.chunks(2) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 for (l, v) in pair {
-                    egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(14).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+                    egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(14).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
                         ui.set_width(cw - 30.0);
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.spacing_mut().item_spacing.y = 3.0;
                             ui.label(RichText::new(*l).size(12.0).color(MUTED));
-                            ui.add(egui::Label::new(RichText::new(v).font(heading(17.0)).color(TEXT)).truncate());
+                            ui.add(egui::Label::new(RichText::new(v).font(heading(16.0)).color(TEXT)).truncate());
                         });
                     });
                 }
@@ -1107,7 +1766,8 @@ impl ConsoleCastApp {
             let fill = if resp.hovered() { Color32::from_rgb(0x3A, 0x14, 0x17) } else { RED_BG };
             ui.painter().rect_filled(rect, 16.0, fill);
             ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0, RED_BORDER), StrokeKind::Inside);
-            let g = ui.painter().layout_no_wrap("End stream".into(), heading(17.0), RED_SOFT);
+            let text = if self.outs.len() > 1 { "End on all platforms" } else { "End stream" };
+            let g = ui.painter().layout_no_wrap(text.into(), heading(17.0), RED_SOFT);
             let total = 12.0 + 10.0 + g.size().x;
             let x0 = rect.center().x - total / 2.0;
             ui.painter().rect_filled(Rect::from_center_size(Pos2::new(x0 + 6.0, rect.center().y), Vec2::splat(12.0)), 3.0, RED_SOFT);
@@ -1118,14 +1778,731 @@ impl ConsoleCastApp {
         });
     }
 
+    // ---------------------------------------------------------- destinations
+
+    fn recheck_servers(&mut self) {
+        self.net_check = Some(check_servers(&self.hub.ctx, &self.cfg));
+    }
+
+    fn destinations_screen(&mut self, ui: &mut egui::Ui) {
+        self.header(ui, "Destinations", "Where your stream goes. Turn on as many as your upload allows.", |_| {});
+        ui.add_space(20.0);
+        if self.live {
+            banner(ui, "You're live. Changes here apply the next time you go live.", false);
+            ui.add_space(12.0);
+        }
+        let avail = ui.available_rect_before_wrap();
+        let left = Rect::from_min_max(avail.min, Pos2::new(avail.right() - ASIDE_W - 20.0, avail.bottom()));
+        let right = Rect::from_min_max(Pos2::new(avail.right() - ASIDE_W, avail.top()), avail.max);
+        let q = self.cfg.quality;
+
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        let mut changed = false;
+        let mut pick = None;
+        for (i, d) in self.cfg.destinations.iter_mut().enumerate() {
+            let sel = i == self.dest_sel;
+            let resp = egui::Frame::new()
+                .fill(if sel { RAISED } else { PANEL })
+                .stroke(Stroke::new(1.0, if sel { FIELD_BORDER } else { BORDER }))
+                .corner_radius(16)
+                .inner_margin(egui::Margin::symmetric(16, 12))
+                .show(&mut lui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        badge(ui, d.platform, 36.0);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(d.platform.name()).size(15.0).strong().color(TEXT));
+                            let (t, c) = if d.ready() {
+                                (format!("Key saved · {:.1} Mbps", d.kbps(q) as f32 / 1000.0), OK_GREEN)
+                            } else {
+                                ("Not set up".to_string(), DIM)
+                            };
+                            ui.label(RichText::new(t).size(12.0).color(c));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let ready = d.ready();
+                            if switch(ui, &mut d.enabled, ready).changed() {
+                                changed = true;
+                            }
+                        });
+                    });
+                })
+                .response;
+            // Clicking the card (not its switch) opens it in the editor.
+            let click = lui.interact(resp.rect, egui::Id::unique(("lb-dest", i)), Sense::click());
+            if click.clicked() && !changed {
+                pick = Some(i);
+            }
+            lui.add_space(8.0);
+        }
+        if let Some(i) = pick {
+            if i != self.dest_sel {
+                self.dest_sel = i;
+                self.dest_test_result = None;
+            }
+        }
+
+        // Upload total
+        let on: Vec<&config::Destination> = self.cfg.destinations.iter().filter(|d| d.enabled && d.ready()).collect();
+        let total: u32 = on.iter().map(|d| d.kbps(q)).sum();
+        lui.add_space(6.0);
+        egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(16).inner_margin(egui::Margin::symmetric(16, 14)).show(&mut lui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Upload needed").size(12.0).strong().color(LABEL));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{:.1} Mbps", total as f32 / 1000.0)).font(heading(18.0)).color(TEXT));
+                });
+            });
+            ui.add_space(4.0);
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+            ui.painter().rect_filled(bar, 4.0, RAISED);
+            let mut x = bar.left();
+            let scale = bar.width() / (total.max(1) as f32 * 1.5);
+            for d in &on {
+                let w = d.kbps(q) as f32 * scale;
+                ui.painter().rect_filled(Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new((w - 2.0).max(1.0), bar.height())), 4.0, platform_color(d.platform));
+                x += w;
+            }
+            ui.add_space(6.0);
+            let hint = match on.len() {
+                0 => "Turn on at least one destination.".to_string(),
+                n => format!(
+                    "{n} platform{} · keep your internet upload above {:.0} Mbps so it never gets tight",
+                    if n == 1 { "" } else { "s" },
+                    (total as f32 * 1.5 / 1000.0).ceil()
+                ),
+            };
+            ui.label(RichText::new(hint).size(12.0).color(DIM));
+        });
+        if changed {
+            self.save();
+            self.recheck_servers();
+        }
+
+        // Editor
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(20).inner_margin(22).show(&mut rui, |ui| {
+            ui.set_width(ASIDE_W - 46.0);
+            ui.set_min_height(right.height() - 46.0);
+            self.destination_editor(ui);
+        });
+    }
+
+    fn destination_editor(&mut self, ui: &mut egui::Ui) {
+        let i = self.dest_sel.min(self.cfg.destinations.len() - 1);
+        let q = self.cfg.quality;
+        let platform = self.cfg.destinations[i].platform;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.horizontal(|ui| {
+            badge(ui, platform, 32.0);
+            ui.add_space(4.0);
+            ui.label(RichText::new(platform.name()).font(heading(20.0)).color(TEXT));
+        });
+        ui.add_space(14.0);
+
+        let mut changed = false;
+        field_label(ui, "Server");
+        match platform.fixed_server() {
+            Some(server) => {
+                egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(12).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(server).size(13.0).color(MUTED)).truncate());
+                });
+                ui.label(RichText::new("Set automatically").size(12.0).color(DIM));
+            }
+            None => {
+                let hint = if platform == Platform::Kick { "rtmps://…live-video.net/app/" } else { "rtmp://your.server/live/" };
+                let d = &mut self.cfg.destinations[i];
+                if ui.add(field(&mut d.server, hint).desired_width(f32::INFINITY)).changed() {
+                    changed = true;
+                }
+                let t = d.server.trim();
+                let bad = !t.is_empty() && !(t.starts_with("rtmp://") || t.starts_with("rtmps://"));
+                let (msg, c) = if bad {
+                    ("Must start with rtmp:// or rtmps://", WARN)
+                } else if platform == Platform::Kick {
+                    ("Kick calls this the Stream URL", DIM)
+                } else {
+                    ("Any RTMP or RTMPS address", DIM)
+                };
+                ui.label(RichText::new(msg).size(12.0).color(c));
+            }
+        }
+        ui.add_space(12.0);
+
+        field_label(ui, if platform == Platform::Custom { "Stream key (optional)" } else { "Stream key" });
+        let show_key = self.show_key;
+        let mut toggle = false;
+        egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, FIELD_BORDER)).corner_radius(12).inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut self.cfg.destinations[i].key)
+                    .id(egui::Id::unique(("lb-key", i)))
+                    .hint_text("Paste your stream key")
+                    .password(!show_key)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::symmetric(10, 10))
+                    .font(FontId::proportional(14.0))
+                    .desired_width(ui.available_width() - 40.0);
+                if ui.add(edit).changed() {
+                    changed = true;
+                }
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+                let resp = resp.on_hover_text(if show_key { "Hide key" } else { "Show key" });
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, 8.0, RAISED);
+                }
+                eye_icon(ui.painter(), r.center(), MUTED, !show_key);
+                if resp.clicked() {
+                    toggle = true;
+                }
+            });
+        });
+        if toggle {
+            self.show_key = !self.show_key;
+        }
+        ui.label(RichText::new(platform.key_help()).size(12.0).color(DIM));
+        ui.add_space(14.0);
+
+        if changed {
+            let live = self.live;
+            let d = &mut self.cfg.destinations[i];
+            // A destination switches itself on once it's set up, and off if it no longer is.
+            if !d.ready() {
+                d.enabled = false;
+            } else if !live && !d.enabled && !d.key.trim().is_empty() {
+                d.enabled = true;
+            }
+            self.dest_test_result = None;
+            self.save();
+            self.recheck_servers();
+        }
+
+        let d = self.cfg.destinations[i].clone();
+        let (w, h) = q.size();
+        let rate = d.kbps(q);
+        let capped = platform.max_kbps().is_some_and(|m| m < q.upload_bitrate_kbps());
+        egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(14).inner_margin(14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(RichText::new("Sent to this platform").size(12.0).strong().color(LABEL));
+            ui.label(RichText::new(format!("{w}×{h} · {} fps · {:.1} Mbps", q.fps(), rate as f32 / 1000.0)).font(heading(16.0)).color(TEXT));
+            let note = if capped {
+                format!("Capped at {}'s {:.0} Mbps limit", platform.short(), rate as f32 / 1000.0)
+            } else {
+                "Follows your Quality setting".to_string()
+            };
+            ui.label(RichText::new(note).size(12.0).color(DIM));
+        });
+        ui.add_space(12.0);
+
+        let testing = self.dest_test.is_some();
+        ui.horizontal(|ui| {
+            let button = egui::Button::new(RichText::new(if testing { "Testing…" } else { "Test connection" }).size(13.0).color(LABEL))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0, FIELD_BORDER))
+                .corner_radius(255)
+                .min_size(Vec2::new(0.0, 36.0));
+            if ui.add_enabled(d.ready() && !testing, button).clicked() {
+                if let Some(url) = d.url() {
+                    self.dest_test_result = None;
+                    self.dest_test = Some(spawn_task(&self.hub.ctx, move || reach(&url)));
+                }
+            }
+            if let Some((ti, res)) = &self.dest_test_result {
+                if *ti == i {
+                    let (t, c) = match res {
+                        Ok(()) => ("Server reachable".to_string(), OK_GREEN),
+                        Err(e) => (format!("Can't reach it: {e}"), WARN),
+                    };
+                    ui.add(egui::Label::new(RichText::new(t).size(12.0).color(c)).truncate());
+                }
+            }
+        });
+        ui.label(RichText::new("Checks the server answers. The key itself is checked when you go live.").size(11.0).color(DIM));
+    }
+
+    // --------------------------------------------------------------- consoles
+
+    /// Network scans (every 8 s while not live) and wake-ups in progress.
+    fn poll_consoles(&mut self) {
+        if let Some(r) = take_task(&mut self.scan_task) {
+            self.found = r.unwrap_or_default();
+            self.scanned_once = true;
+            // A PS5 that got a new IP from the router is found again by its id.
+            let mut changed = false;
+            for c in self.cfg.consoles.iter_mut() {
+                if let Some(f) = self.found.iter().find(|f| c.is(&f.host_id, &f.host_name, &f.ip)) {
+                    if c.ip != f.ip {
+                        self.hub.push_log(format!("{} moved to {} (was {})", c.label(), f.ip, c.ip));
+                        c.ip = f.ip.clone();
+                        changed = true;
+                    }
+                    if c.host_id.is_empty() && !f.host_id.is_empty() {
+                        c.host_id = f.host_id.clone();
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.save();
+            }
+        }
+        let quiet = !self.live && self.session.is_none() && self.waking.is_none();
+        if quiet && self.scan_task.is_none() && self.last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(8)) {
+            self.last_scan = Some(Instant::now());
+            let known: Vec<String> = self.cfg.consoles.iter().map(|c| c.ip.clone()).collect();
+            self.scan_task = Some(spawn_task(&self.hub.ctx, move || Ok(discovery::scan(&known, Duration::from_millis(1500)))));
+        }
+
+        let done = self.waking.as_mut().and_then(|w| take_task(&mut Some(w.task.clone())).map(|r| (w.console, r)));
+        if let Some((i, r)) = done {
+            self.waking = None;
+            match r {
+                Ok(()) => {
+                    self.hub.push_log("Console is awake; connecting".into());
+                    self.cfg.selected = i;
+                    self.connect();
+                }
+                Err(e) if e == "cancelled" => {}
+                Err(e) => self.error = Some(e),
+            }
+            self.last_scan = None;
+        }
+    }
+
+    fn console_state(&self, i: usize) -> ConsoleState {
+        if i == self.cfg.selected && self.session.is_some() {
+            return match self.conn() {
+                Conn::Connected => ConsoleState::Connected,
+                _ => ConsoleState::Connecting,
+            };
+        }
+        if let Some(w) = self.waking.as_ref().filter(|w| w.console == i) {
+            return ConsoleState::Waking(w.since.elapsed().as_secs());
+        }
+        let Some(c) = self.cfg.consoles.get(i) else { return ConsoleState::Offline };
+        match self.found.iter().find(|f| c.is(&f.host_id, &f.host_name, &f.ip)) {
+            Some(f) if f.state == discovery::State::Ready => ConsoleState::Ready(f.running_app.clone()),
+            Some(_) => ConsoleState::Standby,
+            None if !self.scanned_once => ConsoleState::Checking,
+            None => ConsoleState::Offline,
+        }
+    }
+
+    fn state_text(st: &ConsoleState) -> (String, Color32) {
+        match st {
+            ConsoleState::Checking => ("Checking…".into(), DIM),
+            ConsoleState::Ready(Some(app)) => (format!("Ready · playing {app}"), OK_GREEN),
+            ConsoleState::Ready(None) => ("Ready".into(), OK_GREEN),
+            ConsoleState::Standby => ("Rest mode".into(), WARN),
+            ConsoleState::Offline => ("Not found on the network".into(), DIM),
+            ConsoleState::Waking(s) => (format!("Waking up · {s} s"), WARN),
+            ConsoleState::Connecting => ("Connecting…".into(), WARN),
+            ConsoleState::Connected => ("Connected".into(), OK_GREEN),
+        }
+    }
+
+    /// Connects to console `i`, waking it first if it's in rest mode.
+    fn connect_console(&mut self, i: usize) {
+        if i >= self.cfg.consoles.len() {
+            return;
+        }
+        self.cfg.selected = i;
+        self.save();
+        self.screen = Screen::Main;
+        if self.console_state(i) == ConsoleState::Standby {
+            self.start_wake(i);
+        } else {
+            self.connect();
+        }
+    }
+
+    fn start_wake(&mut self, i: usize) {
+        let c = self.cfg.consoles[i].clone();
+        let Some(cred) = c.wake_credential() else {
+            self.error = Some("This console's pairing can't wake it. Turn it on with the controller, then press Connect.".into());
+            return;
+        };
+        self.error = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let log = self.hub.clone();
+        let task = spawn_task(&self.hub.ctx, move || {
+            let start = Instant::now();
+            let mut last_wake: Option<Instant> = None;
+            log.push_log(format!("Waking {} at {}", c.label(), c.ip));
+            while start.elapsed() < Duration::from_secs(90) {
+                if stop.load(Ordering::Relaxed) {
+                    anyhow::bail!("cancelled");
+                }
+                if last_wake.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    discovery::wake(&c.ip, cred, !c.ps4)?;
+                    last_wake = Some(Instant::now());
+                }
+                if discovery::probe(&c.ip, !c.ps4).is_some_and(|f| f.state == discovery::State::Ready) {
+                    log.push_log(format!("{} woke up after {} s", c.label(), start.elapsed().as_secs()));
+                    // Remote Play takes a few more seconds than discovery to be ready
+                    // (connecting at once gets "not ready", login state 0x2).
+                    for _ in 0..16 {
+                        if stop.load(Ordering::Relaxed) {
+                            anyhow::bail!("cancelled");
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            let m = c.model();
+            anyhow::bail!(
+                "The {m} didn't wake up. On the {m}, turn on Stay Connected to the Internet and Enable Turning On {m} \
+                 from Network in its power saving settings, or turn it on with the controller."
+            )
+        });
+        self.waking = Some(Waking { console: i, since: Instant::now(), task, cancel });
+    }
+
+    fn cancel_wake(&mut self) {
+        if let Some(w) = self.waking.take() {
+            w.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn start_pairing(&mut self, ip: Option<String>) {
+        self.cfg.ps5_ip = ip.unwrap_or_default();
+        self.pin.clear();
+        self.pair_msg = None;
+        self.screen = Screen::Pairing;
+    }
+
+    fn ago(unix: u64) -> String {
+        if unix == 0 {
+            return "never used".into();
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        match now.saturating_sub(unix) / 86_400 {
+            0 => "last used today".into(),
+            1 => "last used yesterday".into(),
+            d => format!("last used {d} days ago"),
+        }
+    }
+
+    /// The selected console on the Stream screen, with a link to change it.
+    fn console_card(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let Some(c) = self.cfg.console().cloned() else { return };
+        let (status, dot) = Self::state_text(&self.console_state(self.cfg.selected));
+        let mut open = false;
+        ui.horizontal(|ui| {
+            field_label(ui, "Console");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !busy && self.waking.is_none() {
+                    let label = if self.cfg.consoles.len() > 1 { "Change" } else { "Manage" };
+                    open = link_button(ui, label).clicked();
+                }
+            });
+        });
+        egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(14).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                ui.painter().rect_filled(r, 9.0, RAISED);
+                console_icon(ui.painter(), r.center(), 32.0, c.ps4, MUTED);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(c.label()).size(14.0).strong().color(TEXT));
+                    ui.horizontal(|ui| {
+                        let (d, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(d.center(), 3.5, dot);
+                        ui.add(egui::Label::new(RichText::new(format!("{} · {status}", c.ip)).size(12.0).color(MUTED)).truncate());
+                    });
+                });
+            });
+        });
+        if open {
+            self.screen = Screen::Consoles;
+        }
+    }
+
+    fn consoles_screen(&mut self, ui: &mut egui::Ui) {
+        let busy = self.live || self.session.is_some() || self.waking.is_some();
+        let mut add = false;
+        self.header(ui, "Consoles", "Pick the console you want to stream from.", |ui| {
+            if pill_button(ui, "+ Add a console").clicked() {
+                add = true;
+            }
+            if self.scan_task.is_some() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Searching your network…").size(12.0).color(DIM));
+            }
+        });
+        if add {
+            self.start_pairing(None);
+            return;
+        }
+        ui.add_space(20.0);
+        if let Some(err) = self.error.clone() {
+            if banner(ui, &err, true) {
+                self.error = None;
+            }
+            ui.add_space(12.0);
+        }
+
+        let avail = ui.available_rect_before_wrap();
+        let left = Rect::from_min_max(avail.min, Pos2::new(avail.right() - ASIDE_W - 20.0, avail.bottom()));
+        let right = Rect::from_min_max(Pos2::new(avail.right() - ASIDE_W, avail.top()), avail.max);
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut lui, |ui| {
+            ui.horizontal(|ui| {
+                field_label(ui, "Your consoles");
+                ui.label(RichText::new(format!("{} paired", self.cfg.consoles.len())).size(12.0).color(DIM));
+            });
+            ui.add_space(4.0);
+
+            enum Act {
+                Select(usize),
+                Connect(usize),
+                Disconnect,
+                Retry,
+                Rename(usize),
+                SaveName,
+                AskRemove(usize),
+                Remove(usize),
+                KeepIt,
+            }
+            let mut act = None;
+            for i in 0..self.cfg.consoles.len() {
+                let c = self.cfg.consoles[i].clone();
+                let st = self.console_state(i);
+                let (status, dot) = Self::state_text(&st);
+                let sel = i == self.cfg.selected;
+                let resp = egui::Frame::new()
+                    .fill(if sel { RAISED } else { PANEL })
+                    .stroke(Stroke::new(1.0, if sel { FIELD_BORDER } else { BORDER }))
+                    .corner_radius(16)
+                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if self.confirm_remove == Some(i) {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(format!("Remove {}?", c.label())).size(15.0).strong().color(TEXT));
+                                    ui.label(RichText::new("You'd need the console's pairing code to add it again.").size(12.0).color(MUTED));
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if pill_button(ui, "Keep it").clicked() {
+                                        act = Some(Act::KeepIt);
+                                    }
+                                    let b = egui::Button::new(RichText::new("Remove").size(13.0).color(RED_SOFT))
+                                        .fill(RED_BG)
+                                        .stroke(Stroke::new(1.0, RED_BORDER))
+                                        .corner_radius(255)
+                                        .min_size(Vec2::new(0.0, 36.0));
+                                    if ui.add(b).clicked() {
+                                        act = Some(Act::Remove(i));
+                                    }
+                                });
+                            });
+                            return;
+                        }
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                            ui.painter().rect_filled(r, 12.0, if sel { PANEL } else { RAISED });
+                            console_icon(ui.painter(), r.center(), 44.0, c.ps4, if sel { ACCENT } else { MUTED });
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(ui.available_width() - 210.0);
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                match &mut self.renaming {
+                                    Some((ri, name)) if *ri == i => {
+                                        let r = ui.add(field(name, c.nickname.as_str()).desired_width(220.0));
+                                        r.request_focus();
+                                        if r.lost_focus() {
+                                            act = Some(Act::SaveName);
+                                        }
+                                    }
+                                    _ => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(c.label()).size(15.0).strong().color(TEXT));
+                                            if sel {
+                                                ui.label(RichText::new("Selected").size(11.0).strong().color(ACCENT));
+                                            }
+                                        });
+                                    }
+                                }
+                                let named = if !c.name.trim().is_empty() && c.name.trim() != c.nickname { format!("{} · ", c.nickname) } else { String::new() };
+                                ui.add(egui::Label::new(RichText::new(format!("{} · {named}{} · {}", c.model(), c.ip, Self::ago(c.last_used))).size(12.0).color(DIM)).truncate());
+                                ui.horizontal(|ui| {
+                                    let (d, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                    ui.painter().circle_filled(d.center(), 3.5, dot);
+                                    ui.add(egui::Label::new(RichText::new(&status).size(12.0).color(MUTED)).truncate());
+                                });
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.menu_button(RichText::new("⋯").size(18.0).color(MUTED), |ui| {
+                                    if ui.button("Rename").clicked() {
+                                        act = Some(Act::Rename(i));
+                                    }
+                                    if ui.add_enabled(!(sel && busy), egui::Button::new("Remove…")).clicked() {
+                                        act = Some(Act::AskRemove(i));
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                let (label, enabled, a) = match st {
+                                    ConsoleState::Connected | ConsoleState::Connecting if !self.live => ("Disconnect", true, Act::Disconnect),
+                                    ConsoleState::Connected | ConsoleState::Connecting => ("Live", false, Act::Disconnect),
+                                    ConsoleState::Waking(_) => ("Waking…", false, Act::Disconnect),
+                                    ConsoleState::Standby => ("Wake & connect", !busy, Act::Connect(i)),
+                                    ConsoleState::Offline => ("Search again", self.scan_task.is_none(), Act::Retry),
+                                    _ => ("Connect", !busy, Act::Connect(i)),
+                                };
+                                let b = egui::Button::new(RichText::new(label).size(13.0).strong().color(if enabled { BG } else { DIM }))
+                                    .fill(if enabled { if label == "Disconnect" || label == "Search again" { LABEL } else { ACCENT } } else { RAISED })
+                                    .corner_radius(255)
+                                    .min_size(Vec2::new(0.0, 36.0));
+                                let r = ui.add_enabled(enabled, b);
+                                let r = if !enabled && busy && !sel { r.on_disabled_hover_text("Disconnect the current console first") } else { r };
+                                if r.clicked() {
+                                    act = Some(a);
+                                }
+                            });
+                        });
+                    })
+                    .response;
+                if act.is_none() && !busy && !sel && self.renaming.is_none() && ui.interact(resp.rect, egui::Id::unique(("lb-console", i)), Sense::click()).clicked() {
+                    act = Some(Act::Select(i));
+                }
+                ui.add_space(8.0);
+            }
+
+            match act {
+                Some(Act::Select(i)) => {
+                    self.cfg.selected = i;
+                    self.save();
+                }
+                Some(Act::Connect(i)) => self.connect_console(i),
+                Some(Act::Disconnect) => self.disconnect(),
+                Some(Act::Retry) => self.last_scan = None,
+                Some(Act::Rename(i)) => self.renaming = Some((i, self.cfg.consoles[i].label().to_string())),
+                Some(Act::SaveName) => {
+                    if let Some((i, name)) = self.renaming.take() {
+                        if let Some(c) = self.cfg.consoles.get_mut(i) {
+                            c.name = if name.trim() == c.nickname { String::new() } else { name.trim().to_string() };
+                        }
+                        self.save();
+                    }
+                }
+                Some(Act::AskRemove(i)) => self.confirm_remove = Some(i),
+                Some(Act::Remove(i)) => {
+                    self.confirm_remove = None;
+                    let name = self.cfg.consoles[i].label().to_string();
+                    self.cfg.remove_console(i);
+                    self.save();
+                    self.hub.push_log(format!("Removed {name}"));
+                    if self.cfg.consoles.is_empty() {
+                        self.start_pairing(None);
+                    }
+                }
+                Some(Act::KeepIt) => self.confirm_remove = None,
+                None => {}
+            }
+
+            // PS5s on the network that aren't paired yet.
+            let unpaired: Vec<Found> = self
+                .found
+                .iter()
+                .filter(|f| !self.cfg.consoles.iter().any(|c| c.is(&f.host_id, &f.host_name, &f.ip)))
+                .cloned()
+                .collect();
+            ui.add_space(12.0);
+            field_label(ui, "Found on your network");
+            ui.add_space(2.0);
+            if unpaired.is_empty() {
+                let t = if self.scanned_once { "No other console found. Use Add a console to pair one by its IP address." } else { "Searching…" };
+                ui.label(RichText::new(t).size(12.0).color(DIM));
+            }
+            let mut pair = None;
+            for f in &unpaired {
+                egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(14).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(&f.host_name).size(14.0).strong().color(TEXT));
+                            let st = if f.state == discovery::State::Ready { "Ready" } else { "Rest mode" };
+                            let m = if f.ps5 { "PS5" } else { "PS4" };
+                            ui.label(RichText::new(format!("{m} · {} · {st} · not paired yet", f.ip)).size(12.0).color(DIM));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if pill_button(ui, "Pair").clicked() {
+                                pair = Some((f.ip.clone(), !f.ps5));
+                            }
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            if let Some((ip, ps4)) = pair {
+                self.start_pairing(Some(ip));
+                self.pair_ps4 = ps4;
+            }
+        });
+
+        // Account and tips
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(20).inner_margin(22).show(&mut rui, |ui| {
+            ui.set_width(ASIDE_W - 46.0);
+            ui.set_min_height(right.height() - 46.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new("PSN account").font(heading(18.0)).color(TEXT));
+            let have = self.cfg.account_id().is_ok();
+            ui.horizontal(|ui| {
+                let (t, c) = if have { ("Account ID saved · used for all consoles", OK_GREEN) } else { ("No account ID yet", WARN) };
+                ui.label(RichText::new(t).size(12.0).color(c));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if link_button(ui, "Change").clicked() {
+                        self.redo_sign_in = true;
+                        self.screen = Screen::Pairing;
+                    }
+                });
+            });
+            ui.label(RichText::new("Each console must have this PSN account as one of its users.").size(12.0).color(DIM));
+            ui.add_space(16.0);
+            ui.label(RichText::new("Waking from rest mode").font(heading(18.0)).color(TEXT));
+            ui.label(
+                RichText::new(
+                    "ConsoleCast can turn on a console in rest mode. Turn on Stay Connected to the Internet and Enable Turning On \
+                     from Network in Features Available in Rest Mode: on a PS5 under Settings → System → Power Saving, \
+                     on a PS4 under Settings → Power Saving Settings.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+            ui.add_space(16.0);
+            ui.label(RichText::new("IP addresses").font(heading(18.0)).color(TEXT));
+            ui.label(
+                RichText::new("If your router gives a console a new IP address, ConsoleCast finds it on the network and updates it for you.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+        });
+    }
+
     // ---------------------------------------------------------------- pairing
 
     fn pairing_screen(&mut self, ui: &mut egui::Ui) {
         let have_id = config::decode_account_id(&self.account_input).is_ok();
-        let paired = self.cfg.pairing().is_some();
+        let paired = !self.cfg.consoles.is_empty();
         let step = if !have_id || self.redo_sign_in { 1 } else { 2 };
 
-        self.header(ui, "Link your PS5", "One-time setup. Takes about two minutes.", |_| {});
+        if paired {
+            self.header(ui, "Add a console", "Pair another PS5 or PS4. Your saved ones stay as they are.", |_| {});
+        } else {
+            self.header(ui, "Link your console", "One-time setup. Takes about two minutes.", |_| {});
+        }
         ui.add_space(22.0);
 
         // Step cards
@@ -1133,8 +2510,8 @@ impl ConsoleCastApp {
         let cw = (w - 24.0) / 3.0;
         let steps = [
             ("PlayStation sign-in", if have_id { "Account ID saved" } else { "Sign in on Sony's page" }, if have_id && step != 1 { 0 } else if step == 1 { 1 } else { 2 }),
-            ("Link your PS5", "IP address and pairing code", if paired && step != 2 { 0 } else if step == 2 { 1 } else { 2 }),
-            ("Facebook stream key", "Then you're ready to go live", 2),
+            ("Link your console", "IP address and pairing code", if paired && step != 2 { 0 } else if step == 2 { 1 } else { 2 }),
+            ("Stream keys", "Add them under Destinations", 2),
         ];
         let mut clicked_step = None;
         ui.horizontal_top(|ui| {
@@ -1254,11 +2631,19 @@ impl ConsoleCastApp {
     }
 
     fn ps5_info(&self, ui: &mut egui::Ui) {
+        let m = if self.pair_ps4 { "PS4" } else { "PS5" };
         ui.spacing_mut().item_spacing.y = 14.0;
-        ui.label(RichText::new("On your PS5").font(heading(20.0)).color(TEXT));
-        ui.label(RichText::new("Make sure Remote Play is turned on, then open Link Device. Your PS5 shows an 8-digit code for about 5 minutes.").size(14.0).color(MUTED));
+        ui.label(RichText::new(format!("On your {m}")).font(heading(20.0)).color(TEXT));
+        let (how, path): (&str, &[&str]) = if self.pair_ps4 {
+            ("Turn on Remote Play, then open Add Device. Your PS4 shows an 8-digit code for about 5 minutes.",
+             &["Settings", "Remote Play Connection Settings", "Add Device"])
+        } else {
+            ("Make sure Remote Play is turned on, then open Link Device. Your PS5 shows an 8-digit code for about 5 minutes.",
+             &["Settings", "System", "Remote Play", "Link Device"])
+        };
+        ui.label(RichText::new(how).size(14.0).color(MUTED));
         ui.horizontal_wrapped(|ui| {
-            for s in ["Settings", "System", "Remote Play", "Link Device"] {
+            for s in path {
                 path_chip(ui, s);
             }
         });
@@ -1266,7 +2651,7 @@ impl ConsoleCastApp {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                ui.label(RichText::new("YOUR PS5 SCREEN SHOWS").size(12.0).color(DIM));
+                ui.label(RichText::new(format!("YOUR {m} SCREEN SHOWS")).size(12.0).color(DIM));
                 ui.label(RichText::new("4820 1739").font(heading(34.0)).color(TEXT));
                 ui.label(RichText::new("Example code").size(12.0).color(DIM));
             });
@@ -1275,9 +2660,16 @@ impl ConsoleCastApp {
 
     fn pair_form(&mut self, ui: &mut egui::Ui, paired: bool) {
         ui.spacing_mut().item_spacing.y = 8.0;
-        field_label(ui, "PS5 IP address");
+        field_label(ui, "Console");
+        if let Some(i) = segmented(ui, &["PS5", "PS4"], self.pair_ps4 as usize, self.pair_task.is_none()) {
+            self.pair_ps4 = i == 1;
+        }
+        ui.add_space(6.0);
+        let m = if self.pair_ps4 { "PS4" } else { "PS5" };
+        field_label(ui, &format!("{m} IP address"));
         ui.add(field(&mut self.cfg.ps5_ip, "192.168.1.24").desired_width(f32::INFINITY));
-        ui.label(RichText::new("PS5: Settings › Network › Connection Status › IPv4 Address").size(12.0).color(DIM));
+        let where_ip = if self.pair_ps4 { "PS4: Settings › Network › View Connection Status › IP Address" } else { "PS5: Settings › Network › Connection Status › IPv4 Address" };
+        ui.label(RichText::new(where_ip).size(12.0).color(DIM));
         ui.add_space(10.0);
         field_label(ui, "Pairing code");
         pin_boxes(ui, &mut self.pin);
@@ -1289,20 +2681,21 @@ impl ConsoleCastApp {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 if paired && big_button(ui, Vec2::new(96.0, 52.0), "Back", RAISED, LABEL, None, true).clicked() {
-                    self.screen = Screen::Main;
+                    self.screen = Screen::Consoles;
                     self.pair_msg = None;
                 }
                 let have_id = config::decode_account_id(&self.account_input).is_ok();
                 let ready = have_id && !self.cfg.ps5_ip.trim().is_empty() && self.pin.len() == 8 && self.pair_task.is_none();
-                let label = if self.pair_task.is_some() { "Pairing…" } else { "Pair PS5" };
-                if big_button(ui, Vec2::new(ui.available_width(), 52.0), label, ACCENT, BG, None, ready).clicked() {
+                let label = if self.pair_task.is_some() { "Pairing…".to_string() } else { format!("Pair {m}") };
+                if big_button(ui, Vec2::new(ui.available_width(), 52.0), &label, ACCENT, BG, None, ready).clicked() {
                     self.save();
                     let host = self.cfg.ps5_ip.clone();
                     let pin: u32 = self.pin.parse().unwrap_or(0);
+                    let ps5 = !self.pair_ps4;
                     let account = config::decode_account_id(&self.account_input).unwrap();
                     let hub = self.hub.clone();
                     self.pair_msg = None;
-                    self.pair_task = Some(spawn_task(ui.ctx(), move || chiaki::register(&host, account, pin, hub)));
+                    self.pair_task = Some(spawn_task(ui.ctx(), move || chiaki::register(&host, account, pin, ps5, hub)));
                 }
             });
         });
@@ -1416,6 +2809,105 @@ fn pill(ui: &mut egui::Ui, text: &str, font: FontId, fg: Color32, dot: Color32, 
     }
     p.circle_filled(Pos2::new(r.left() + pad + dot_d / 2.0, r.center().y), dot_d / 2.0, dot);
     p.galley(Pos2::new(r.left() + pad + dot_d + 8.0, r.center().y - g.size().y / 2.0), g, fg);
+}
+
+fn platform_color(p: Platform) -> Color32 {
+    match p {
+        Platform::Facebook => Color32::from_rgb(0x18, 0x77, 0xF2),
+        Platform::Twitch => Color32::from_rgb(0x91, 0x46, 0xFF),
+        Platform::YouTube => Color32::from_rgb(0xFF, 0x00, 0x33),
+        Platform::Kick => Color32::from_rgb(0x53, 0xFC, 0x18),
+        Platform::Custom => Color32::from_rgb(0x3F, 0x3F, 0x46),
+    }
+}
+
+/// The platform's coloured square with its letter.
+fn badge(ui: &mut egui::Ui, p: Platform, size: f32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    ui.painter().rect_filled(r, size * 0.28, platform_color(p));
+    let fg = if p == Platform::Kick { BG } else { Color32::WHITE };
+    match p {
+        Platform::YouTube => {
+            // A play triangle (the font may not have ▶).
+            let c = r.center();
+            let k = size * 0.18;
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![c + Vec2::new(-k * 0.8, -k), c + Vec2::new(k * 1.1, 0.0), c + Vec2::new(-k * 0.8, k)],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        Platform::Custom => {
+            for dx in [-1.0, 0.0, 1.0] {
+                ui.painter().circle_filled(r.center() + Vec2::new(dx * size * 0.2, 0.0), size * 0.06, fg);
+            }
+        }
+        _ => {
+            let glyph = match p {
+                Platform::Facebook => "f",
+                Platform::Twitch => "t",
+                _ => "K",
+            };
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, heading(size * 0.55), fg);
+        }
+    }
+}
+
+/// An on/off switch; the response is `changed()` when flipped.
+fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool) -> egui::Response {
+    let (r, mut resp) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool(resp.id, *on && enabled);
+    let track = if enabled { Color32::from_gray(0x3F).lerp_to_gamma(ACCENT, t) } else { RAISED };
+    ui.painter().rect_filled(r, 11.0, track);
+    let x = egui::lerp((r.left() + 11.0)..=(r.right() - 11.0), t);
+    let knob = if !enabled { DIM } else if *on { BG } else { TEXT };
+    ui.painter().circle_filled(Pos2::new(x, r.center().y), 8.0, knob);
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
+fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Label::new(RichText::new(text).size(12.0).strong().color(ACCENT)).sense(Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Opens a TCP connection to the server of an rtmp(s):// address.
+fn reach(url: &str) -> anyhow::Result<()> {
+    use std::net::ToSocketAddrs;
+    let (secure, rest) = match url.strip_prefix("rtmps://") {
+        Some(r) => (true, r),
+        None => (false, url.strip_prefix("rtmp://").unwrap_or(url)),
+    };
+    let hostport = rest.split('/').next().unwrap_or("");
+    let (host, port) = match hostport.rsplit_once(':').and_then(|(h, p)| p.parse::<u16>().ok().map(|p| (h, p))) {
+        Some(hp) => hp,
+        None => (hostport, if secure { 443 } else { 1935 }),
+    };
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| anyhow::anyhow!("unknown server name"))?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no address for {host}"))?;
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|_| anyhow::anyhow!("no answer from {host}"))?;
+    Ok(())
+}
+
+/// Checks every switched-on destination's server in the background.
+fn check_servers(ctx: &egui::Context, cfg: &Config) -> Task<Vec<(usize, bool)>> {
+    let urls: Vec<(usize, String)> = cfg
+        .destinations
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.enabled)
+        .filter_map(|(i, d)| d.url().map(|u| (i, u)))
+        .collect();
+    spawn_task(ctx, move || {
+        let handles: Vec<_> = urls.into_iter().map(|(i, u)| std::thread::spawn(move || (i, reach(&u).is_ok()))).collect();
+        Ok(handles.into_iter().filter_map(|h| h.join().ok()).collect())
+    })
 }
 
 fn pill_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -1613,10 +3105,53 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
             p.circle_filled(c + Vec2::new(4.0, 1.0), 1.2, color);
             p.circle_filled(c + Vec2::new(6.5, -1.5), 1.2, color);
         }
+        Icon::Globe => {
+            p.circle_stroke(c, 9.0, s);
+            p.line_segment([c + Vec2::new(-9.0, 0.0), c + Vec2::new(9.0, 0.0)], s);
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|k| {
+                    let t = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * k as f32 / 16.0;
+                    c + Vec2::new(4.0 * t.cos(), 9.0 * t.sin())
+                })
+                .collect();
+            p.add(egui::Shape::line(pts.clone(), s));
+            p.add(egui::Shape::line(pts.iter().map(|q| Pos2::new(2.0 * c.x - q.x, q.y)).collect(), s));
+        }
         Icon::Log => {
             for (dy, w) in [(-5.0, 16.0), (0.0, 10.0), (5.0, 13.0)] {
                 p.line_segment([c + Vec2::new(-8.0, dy), c + Vec2::new(-8.0 + w, dy)], s);
             }
+        }
+    }
+}
+
+/// A small drawing of the console: an upright body with tall side panels
+/// (PS5) or a flat, slanted, two-layer box (PS4). `tile` is the square it
+/// sits in.
+fn console_icon(p: &egui::Painter, c: Pos2, tile: f32, ps4: bool, color: Color32) {
+    let k = tile / 44.0;
+    let v = |x: f32, y: f32| c + Vec2::new(x * k, y * k);
+    let poly = |pts: Vec<Pos2>, fill: Color32| {
+        p.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+    };
+    if ps4 {
+        // Two slanted slabs with a thin gap, like the console lying flat.
+        poly(vec![v(-11.0, -6.5), v(14.0, -6.5), v(11.0, -0.8), v(-14.0, -0.8)], color);
+        poly(vec![v(-14.0, 0.8), v(11.0, 0.8), v(8.5, 5.5), v(-16.0, 5.5)], color.gamma_multiply(0.75));
+        p.line_segment([v(-5.0, -6.5), v(-8.0, -0.8)], Stroke::new(1.2 * k, Color32::from_rgb(0x14, 0x14, 0x16)));
+    } else {
+        // Dark centre body between two panels that flare out at the top and
+        // bottom and pinch in at the middle.
+        let body = Rect::from_center_size(c, Vec2::new(5.0 * k, 22.0 * k));
+        p.rect_filled(body, 1.5 * k, color.gamma_multiply(0.45));
+        for side in [-1.0f32, 1.0] {
+            let x0 = 2.8 * side;
+            let x_top = 8.5 * side;
+            let x_mid = 6.0 * side;
+            let x_bot = 7.5 * side;
+            let order = |pts: Vec<Pos2>| if side < 0.0 { pts.into_iter().rev().collect() } else { pts };
+            poly(order(vec![v(x0, -13.0), v(x_top, -12.0), v(x_mid, 0.0), v(x0, 0.0)]), color);
+            poly(order(vec![v(x0, 0.0), v(x_mid, 0.0), v(x_bot, 12.0), v(x0, 13.0)]), color);
         }
     }
 }
@@ -1649,32 +3184,79 @@ fn eye_icon(p: &egui::Painter, c: Pos2, color: Color32, slashed: bool) {
 }
 
 /// Turns ffmpeg's last error lines into something a streamer can act on.
-fn friendly_live_error(ffmpeg_lines: &str) -> String {
+/// Facebook said no to the key itself: retrying won't help.
+fn key_rejected(ffmpeg_lines: &str) -> bool {
     let l = ffmpeg_lines.to_lowercase();
-    let what = if l.contains("publish rejected") || l.contains("server error") || l.contains("operation not permitted") {
-        "Facebook refused the stream key. Copy a fresh key from Facebook → Live Producer → Streaming software \
-         (keys change for each live video unless you turn on \"Use persistent stream key\")."
+    l.contains("publish rejected") || l.contains("server error") || l.contains("operation not permitted")
+}
+
+fn friendly_live_error(platform: Platform, ffmpeg_lines: &str) -> String {
+    let l = ffmpeg_lines.to_lowercase();
+    let name = platform.short();
+    let what = if key_rejected(ffmpeg_lines) {
+        match platform {
+            Platform::Facebook => "Facebook refused the stream key. Copy a fresh key from Facebook → Live Producer → Streaming software \
+                 (keys change for each live video unless you turn on \"Use persistent stream key\")."
+                .to_string(),
+            _ => format!("{name} refused the stream key. Copy it again from {name} and paste it in Destinations."),
+        }
     } else if l.contains("error opening output") || l.contains("connection reset") || l.contains("i/o error") {
-        "Couldn't keep a connection to Facebook's live server. Check your internet connection and that the stream key is current, then try again."
+        format!("Couldn't keep a connection to {name}'s live server. Check your internet connection and that the stream key is current, then try again.")
     } else if l.contains("broken pipe") || l.contains("end of file") || l.contains("10054") || l.contains("10053") {
-        "Facebook closed the connection. The live video may have ended on Facebook, or the key was used somewhere else."
+        format!("{name} closed the connection. The live video may have ended on {name}, or the key was used somewhere else.")
     } else {
-        "The Facebook stream stopped."
+        format!("The {name} stream stopped.")
     };
     let detail = hide_stream_key(ffmpeg_lines.lines().last().unwrap_or(""));
     format!("{what}\n\nDetails: {detail}")
 }
 
-/// Never show the stream key on screen (people stream their screen).
+/// Replaces the stream key (the last path part of any rtmp:// or rtmps://
+/// address) in a log line, whatever the platform.
 fn hide_stream_key(line: &str) -> String {
-    match line.find("/rtmp/") {
-        Some(i) => {
-            let rest = &line[i + 6..];
-            let end = rest.find(|c: char| c.is_whitespace() || c == ':').unwrap_or(rest.len());
-            format!("{}/rtmp/<stream key>{}", &line[..i], &rest[end..])
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(i) = rest.find("rtmp") {
+        let after = &rest[i..];
+        let scheme_len = if after.starts_with("rtmps://") {
+            8
+        } else if after.starts_with("rtmp://") {
+            7
+        } else {
+            out.push_str(&rest[..i + 4]);
+            rest = &rest[i + 4..];
+            continue;
+        };
+        out.push_str(&rest[..i]);
+        out.push_str(&after[..scheme_len]);
+        let body = &after[scheme_len..];
+        // The address ends at whitespace or a quote, or at ':' once past the
+        // host (ffmpeg writes "address: error").
+        let host_end = body.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(body.len());
+        let end = body[host_end..]
+            .find(|c: char| c.is_whitespace() || c == ':' || c == '\'' || c == '"')
+            .map_or(body.len(), |e| host_end + e);
+        let url = &body[..end];
+        match url.rfind('/') {
+            Some(slash) if slash + 1 < url.len() => {
+                out.push_str(&url[..slash + 1]);
+                out.push_str("<stream key>");
+            }
+            _ => out.push_str(url),
         }
-        None => line.to_string(),
+        rest = &body[end..];
     }
+    out.push_str(rest);
+    out
+}
+
+/// How long after each Remote Play connection the PS5's own
+/// "Remote Play connected" message is kept off the live stream.
+const PS5_MESSAGE_HIDE: Duration = Duration::from_secs(7);
+
+/// "1080p60 · 15 Mbps" for a `Quality::ps5_levels` entry.
+fn level_label((_, h, fps, kbps): (u32, u32, u32, u32)) -> String {
+    format!("{h}p{fps} · {} Mbps", kbps / 1000)
 }
 
 fn hms(secs: u64) -> String {
@@ -1691,12 +3273,23 @@ mod tests {
         let hidden = hide_stream_key(line);
         assert!(!hidden.contains("FB-123"));
         assert!(hidden.ends_with("/rtmp/<stream key>: I/O error"));
-        let msg = friendly_live_error("[rtmps @ 0] Server error: Publish Rejected: Invalid URL\nError opening output files: Operation not permitted");
+        let msg = friendly_live_error(Platform::Facebook, "[rtmps @ 0] Server error: Publish Rejected: Invalid URL\nError opening output files: Operation not permitted");
         assert!(msg.starts_with("Facebook refused the stream key"));
-        assert!(friendly_live_error(line).starts_with("Couldn't keep a connection"));
-        assert!(!friendly_live_error(line).contains("FB-123"));
+        assert!(friendly_live_error(Platform::Facebook, line).starts_with("Couldn't keep a connection to Facebook"));
+        assert!(!friendly_live_error(Platform::Facebook, line).contains("FB-123"));
         let eof = "[vost#0:0/h264_videotoolbox @ 0] Error submitting a packet to the muxer: End of file";
-        assert!(friendly_live_error(eof).starts_with("Facebook closed the connection"));
+        assert!(friendly_live_error(Platform::Facebook, eof).starts_with("Facebook closed the connection"));
+        assert!(friendly_live_error(Platform::Twitch, "x\nbroken pipe").starts_with("Twitch closed the connection"));
+        for (line, key, kept) in [
+            ("[flv] Error: rtmps://ingest.global-contribute.live-video.net/app/live_123_abc: I/O error", "live_123", "/app/<stream key>: I/O error"),
+            ("Opening 'rtmps://a.rtmps.youtube.com/live2/abcd-efgh-ijkl' for writing", "abcd", "/live2/<stream key>' for writing"),
+            ("rtmp://my.server:1935/live/secret1 and rtmp://other/x/secret2", "secret", "rtmp://other/x/<stream key>"),
+        ] {
+            let h = hide_stream_key(line);
+            assert!(!h.contains(key), "{h}");
+            assert!(h.contains(kept), "{h}");
+        }
+        assert_eq!(hide_stream_key("rtmp is fine"), "rtmp is fine");
     }
 
     /// Connects to the PS5 saved in ConsoleCast's config.json and
@@ -1716,10 +3309,13 @@ mod tests {
         let log: streamer::LogFn = { let h = hub.clone(); Arc::new(move |l| h.push_log(l)) };
         let pipe = Pipeline::start(&ffmpeg, &Mode::Preview, cfg.quality, Encoder::X264, (2, 48_000), preview.clone(), stats, log).unwrap();
         *hub.pipeline.lock().unwrap() = Some(pipe);
-        let q = cfg.quality;
-        let (width, height) = q.size();
-        let profile = VideoProfile { width, height, fps: q.fps(), bitrate_kbps: q.ps5_bitrate_kbps() };
-        let session = Session::start(&cfg.ps5_ip, &pairing, account, &profile, hub.clone()).unwrap();
+        // LB_LEVEL picks an automatic-quality level (0 = as chosen in the app).
+        let levels = cfg.quality.ps5_levels();
+        let level: usize = std::env::var("LB_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(levels.len() - 1);
+        let (width, height, fps, bitrate_kbps) = levels[level];
+        println!("asking the PS5 for {}", level_label(levels[level]));
+        let profile = VideoProfile { width, height, fps, bitrate_kbps };
+        let session = Session::start(&cfg.host(), &pairing, account, &profile, hub.clone()).unwrap();
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
             std::thread::sleep(Duration::from_secs(1));
@@ -1746,5 +3342,154 @@ mod tests {
         println!("PS5 frames: {frames}, preview frames: {seq} in {secs:.1} s, preview size {PREVIEW_W}x{PREVIEW_H}");
         assert!(frames > 0, "no video from the PS5");
         assert!(seq > 0, "video arrived but never reached the preview");
+    }
+
+    /// Real PS5 → Live pipeline → a local RTMP receiver (never Facebook), with
+    /// one line of numbers per second, to see where frames go missing.
+    ///   cargo test --release real_ps5_live -- --ignored --nocapture
+    /// LB_SECS sets the length (default 60).
+    #[test]
+    #[ignore]
+    fn real_ps5_live_to_local_rtmp() {
+        config::migrate_from_livebridge();
+        let cfg = Config::load();
+        let pairing = cfg.pairing().expect("pair the PS5 in the app first");
+        let account = cfg.account_id().expect("account id");
+        let ffmpeg = streamer::find_ffmpeg(&cfg.ffmpeg_path).expect("ffmpeg");
+        let secs: u64 = std::env::var("LB_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let dir = std::env::temp_dir().join("consolecast-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let received = dir.join("ps5-live-received.flv");
+        let _ = std::fs::remove_file(&received);
+        let url = "rtmp://127.0.0.1:19351/rtmp/test-key";
+        let mut server = std::process::Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-listen", "1", "-i", url, "-c", "copy", "-f", "flv"])
+            .arg(&received)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+
+        let hub = Arc::new(Hub::new(egui::Context::default()));
+        let preview = Arc::new(Mutex::new(Preview::default()));
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let log: streamer::LogFn = { let h = hub.clone(); Arc::new(move |l| h.push_log(l)) };
+        let q = cfg.quality;
+        let encoder = streamer::detect_encoder(&ffmpeg);
+        let (width, height) = q.size();
+        let profile = VideoProfile { width, height, fps: q.fps(), bitrate_kbps: q.ps5_bitrate_kbps() };
+        let session = Session::start(&cfg.host(), &pairing, account, &profile, hub.clone()).unwrap();
+        // Wait for the audio format before starting ffmpeg, as the app does.
+        std::thread::sleep(Duration::from_secs(3));
+        let fmt = *hub.audio_fmt.lock().unwrap();
+        let pipe = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: q.upload_bitrate_kbps() }, q, encoder, fmt, preview.clone(), stats.clone(), log).unwrap();
+        *hub.pipeline.lock().unwrap() = Some(pipe);
+        println!("quality {} encoder {encoder:?} audio {fmt:?}", q.label());
+
+        let start = Instant::now();
+        let mut last_idr = Instant::now() - Duration::from_secs(5);
+        let mut next_print = Instant::now() + Duration::from_secs(1);
+        let mut prev_frames = hub.frames_seen.load(Ordering::Relaxed);
+        let mut prev_out = 0u64;
+        let mut prev_seq = 0u64;
+        while start.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(50));
+            let waiting = hub.pipeline.lock().unwrap().as_ref().is_some_and(|p| p.waiting_for_keyframe());
+            if (hub.keyframe_needed.swap(false, Ordering::Relaxed) || waiting) && last_idr.elapsed() > Duration::from_secs(1) {
+                session.request_keyframe();
+                last_idr = Instant::now();
+            }
+            if matches!(*hub.conn.lock().unwrap(), Conn::Ended(_)) {
+                println!("session ended after {:.0} s", start.elapsed().as_secs_f32());
+                break;
+            }
+            if Instant::now() >= next_print {
+                next_print += Duration::from_secs(1);
+                let f = hub.frames_seen.load(Ordering::Relaxed);
+                let s = stats.lock().unwrap().clone();
+                let seq = preview.lock().unwrap().seq;
+                println!(
+                    "t={:>3}s ps5={:>3}/s lost={:>4} out={:>3}/s (ffmpeg fps {:>5.1} speed {:>4.2} drop {:>4}) preview={:>2}/s fell_behind={} discarded={} waiting={waiting}",
+                    start.elapsed().as_secs(),
+                    f - prev_frames,
+                    hub.frames_lost_total.load(Ordering::Relaxed),
+                    s.frames.saturating_sub(prev_out),
+                    s.out_fps,
+                    s.speed,
+                    s.dropped,
+                    seq - prev_seq,
+                    hub.fell_behind.load(Ordering::Relaxed),
+                    hub.discarded.load(Ordering::Relaxed),
+                );
+                prev_frames = f;
+                prev_out = s.frames;
+                prev_seq = seq;
+                if let Some(e) = s.exited {
+                    println!("ffmpeg exited: {e:?}");
+                    break;
+                }
+            }
+        }
+        drop(session);
+        hub.pipeline.lock().unwrap().take();
+        let _ = server.kill(); // it waits forever if ffmpeg never connected
+        let _ = server.wait();
+        for l in hub.log.lock().unwrap().iter().filter(|l| !l.contains("Video frame")) {
+            println!("{l}");
+        }
+    }
+
+    /// Drops a working Remote Play session and opens a new one the way the
+    /// app does while live (attempts 8 s apart), timing how long until video
+    /// is back:  cargo test --release real_ps5_reconnect -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_ps5_reconnects_after_session_drop() {
+        config::migrate_from_livebridge();
+        let cfg = Config::load();
+        let pairing = cfg.pairing().expect("pair the PS5 in the app first");
+        let account = cfg.account_id().expect("account id");
+        let q = cfg.quality;
+        let (width, height) = q.size();
+        let profile = VideoProfile { width, height, fps: q.fps(), bitrate_kbps: q.ps5_bitrate_kbps() };
+        let hub = Arc::new(Hub::new(egui::Context::default()));
+        let wait_video = |hub: &Arc<Hub>, secs: u64| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(secs) {
+                if hub.frames_seen.load(Ordering::Relaxed) > 30 {
+                    return true;
+                }
+                if matches!(*hub.conn.lock().unwrap(), Conn::Ended(_)) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        let first = Session::start(&cfg.host(), &pairing, account, &profile, hub.clone()).unwrap();
+        assert!(wait_video(&hub, 15), "no video from the first session");
+        println!("first session: video flowing");
+        let dropped = Instant::now();
+        std::thread::spawn(move || drop(first));
+        let mut attempts = 0;
+        let back = loop {
+            attempts += 1;
+            hub.frames_seen.store(0, Ordering::Relaxed);
+            *hub.conn.lock().unwrap() = Conn::Connecting;
+            let attempt_start = Instant::now();
+            let s = Session::start(&cfg.host(), &pairing, account, &profile, hub.clone()).unwrap();
+            if wait_video(&hub, 8) {
+                drop(s);
+                break Some(dropped.elapsed());
+            }
+            println!("attempt {attempts} failed: {:?}", match &*hub.conn.lock().unwrap() { Conn::Ended(e) => format!("{e:?}"), _ => "no video".into() });
+            std::thread::spawn(move || drop(s));
+            if attempts >= 10 {
+                break None;
+            }
+            let left = Duration::from_secs(8).saturating_sub(attempt_start.elapsed());
+            std::thread::sleep(left);
+        };
+        println!("video back after {back:?} ({attempts} attempts)");
+        assert!(back.is_some(), "couldn't reconnect to the PS5");
     }
 }

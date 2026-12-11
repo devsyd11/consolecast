@@ -1,6 +1,8 @@
 //! The ffmpeg side: takes the PS5's H.264 + PCM audio and
-//!  * in Preview mode, only decodes a small RGBA preview for the window;
-//!  * in Live mode, also re-encodes to Facebook's 1080p settings and pushes RTMPS.
+//!  * in Preview mode, decodes a small RGBA preview for the window;
+//!  * in Live mode, re-encodes to 1080p H.264/AAC and pushes RTMP(S) to one
+//!    platform. Each platform gets its own Live pipeline (own bitrate, own
+//!    connection), so trouble on one doesn't stall the others.
 //!
 //! Video goes in on ffmpeg's stdin, audio through a localhost TCP socket that
 //! ffmpeg connects to, the preview comes back on stdout and progress on stderr.
@@ -28,7 +30,6 @@ use std::time::{Duration, Instant};
 
 pub const PREVIEW_W: usize = 1280;
 pub const PREVIEW_H: usize = 720;
-pub const FACEBOOK_RTMPS: &str = "rtmps://live-api-s.facebook.com:443/rtmp/";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -204,17 +205,125 @@ pub fn detect_encoder(ffmpeg: &Path) -> Encoder {
     Encoder::X264
 }
 
+/// One H.264 keyframe (SPS+PPS+IDR) of a "Reconnecting to the PS5" card.
+/// While the PS5's video is missing, the live pipeline sends this instead,
+/// so Facebook keeps getting video and doesn't end the live video.
+///
+/// The text is drawn by ffmpeg's drawtext filter when this ffmpeg has it.
+/// Homebrew's ffmpeg is built without it, so otherwise ConsoleCast draws the
+/// card itself and hands ffmpeg the picture; a plain card is the last resort.
+pub fn make_slate(ffmpeg: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
+    let big = (h / 16).max(16);
+    let small = (h / 36).max(12);
+    let font = "fontfile='C\\:/Windows/Fonts/segoeui.ttf'";
+    let with_text = format!(
+        "drawtext={font}:text='{SLATE_TITLE}':fontcolor=0xF5F5F5:fontsize={big}:x=(w-tw)/2:y=(h/2)-th,\
+         drawtext={font}:text='{SLATE_SUBTITLE}':fontcolor=0xC5F04A:fontsize={small}:x=(w-tw)/2:y=(h/2)+{small}"
+    );
+    let encode = |c: &mut Command, stdin: Option<Vec<u8>>| -> Option<Vec<u8>> {
+        c.args(["-frames:v", "1", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage"])
+            .args(["-x264-params", "keyint=1", "-f", "h264", "pipe:1"])
+            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = c.spawn().ok()?;
+        let feeder = stdin.map(|data| {
+            let mut pipe = child.stdin.take().unwrap();
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&data);
+            })
+        });
+        let out = child.wait_with_output().ok()?;
+        if let Some(f) = feeder {
+            let _ = f.join();
+        }
+        (out.status.success() && h264::is_keyframe(&out.stdout) && h264::has_sps(&out.stdout)).then_some(out.stdout)
+    };
+    let lavfi = |c: &mut Command| {
+        c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &format!("color=c=0x0A0A0B:s={w}x{h}:r=30:d=1")]);
+    };
+
+    if cfg!(windows) {
+        let mut c = command(ffmpeg);
+        lavfi(&mut c);
+        c.args(["-vf", &with_text]);
+        if let Some(card) = encode(&mut c, None) {
+            return Some(card);
+        }
+    }
+    if let Some(rgba) = slate_picture(w, h) {
+        let mut c = command(ffmpeg);
+        c.args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-i", "pipe:0"]);
+        if let Some(card) = encode(&mut c, Some(rgba)) {
+            return Some(card);
+        }
+    }
+    let mut c = command(ffmpeg);
+    lavfi(&mut c);
+    encode(&mut c, None)
+}
+
+const SLATE_TITLE: &str = "Reconnecting to the console";
+const SLATE_SUBTITLE: &str = "The stream will continue in a moment";
+
+/// System fonts for the reconnect card: (file, face index in a collection).
+const SLATE_FONTS: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
+    ("/System/Library/Fonts/Helvetica.ttc", 0),
+    ("C:/Windows/Fonts/segoeui.ttf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+];
+
+/// Draws the reconnect card (same look as the drawtext version) as RGBA.
+fn slate_picture(w: u32, h: u32) -> Option<Vec<u8>> {
+    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+    let data = SLATE_FONTS.iter().find_map(|(path, i)| std::fs::read(path).ok().map(|d| (d, *i)))?;
+    let font = FontRef::try_from_slice_and_index(&data.0, data.1).ok()?;
+    let (w, h) = (w as usize, h as usize);
+    let mut px = vec![0u8; w * h * 4];
+    for p in px.chunks_exact_mut(4) {
+        p.copy_from_slice(&[0x0A, 0x0A, 0x0B, 0xFF]);
+    }
+    let big = (h / 16).max(16) as f32;
+    let small = (h / 36).max(12) as f32;
+    let mut draw = |text: &str, size: f32, color: [u8; 3], top: f32| {
+        let sf = font.as_scaled(PxScale::from(size));
+        let width: f32 = text.chars().map(|c| sf.h_advance(sf.glyph_id(c))).sum();
+        let mut x = (w as f32 - width) / 2.0;
+        let baseline = top + sf.ascent();
+        for ch in text.chars() {
+            let id = sf.glyph_id(ch);
+            let g = id.with_scale_and_position(PxScale::from(size), ab_glyph::point(x, baseline));
+            x += sf.h_advance(id);
+            let Some(outline) = font.outline_glyph(g) else { continue };
+            let b = outline.px_bounds();
+            outline.draw(|gx, gy, cov| {
+                let (px_x, px_y) = (b.min.x as i64 + gx as i64, b.min.y as i64 + gy as i64);
+                if px_x < 0 || px_y < 0 || px_x >= w as i64 || px_y >= h as i64 {
+                    return;
+                }
+                let i = (px_y as usize * w + px_x as usize) * 4;
+                let a = cov.clamp(0.0, 1.0);
+                for c in 0..3 {
+                    px[i + c] = (px[i + c] as f32 * (1.0 - a) + color[c] as f32 * a).round() as u8;
+                }
+            });
+        }
+        sf.height()
+    };
+    // Like the drawtext layout: title ends at the middle, subtitle starts just below.
+    let title_h = font.as_scaled(PxScale::from(big)).height();
+    draw(SLATE_TITLE, big, [0xF5, 0xF5, 0xF5], h as f32 / 2.0 - title_h);
+    draw(SLATE_SUBTITLE, small, [0xC5, 0xF0, 0x4A], h as f32 / 2.0 + small);
+    Some(px)
+}
+
 #[derive(Clone)]
 pub enum Mode {
     Preview,
-    /// `url` is normally `FACEBOOK_RTMPS` + stream key; tests use a file path.
-    Live { url: String },
-}
-
-impl Mode {
-    pub fn facebook(stream_key: &str) -> Mode {
-        Mode::Live { url: format!("{FACEBOOK_RTMPS}{}", stream_key.trim()) }
-    }
+    /// `url` is a platform's ingest URL with the stream key (tests use a
+    /// file path); `kbps` is the video bitrate for that platform.
+    Live { url: String, kbps: u32 },
 }
 
 #[derive(Default)]
@@ -228,7 +337,18 @@ pub struct Stats {
     pub live: bool,
     pub started: Option<Instant>,
     pub out_fps: f32,
+    /// ffmpeg's own figure: bytes written per second of *video time*. It
+    /// stays on target even when the upload is stuck, so the UI uses
+    /// `upload_kbps` (bytes actually leaving per real second) instead.
     pub bitrate_kbps: f32,
+    pub upload_kbps: f32,
+    /// Output frames in the last real second (ffmpeg's `fps` is an average
+    /// over the whole stream, so one early stall keeps it low for minutes).
+    pub fps_now: f32,
+    frame_mark: Option<(Instant, u64)>,
+    /// Last time the output frame count went up (stall watchdog).
+    pub last_progress: Option<Instant>,
+    size_mark: Option<(Instant, u64)>,
     pub dropped: u64,
     /// Frames ffmpeg repeated to keep a constant frame rate.
     pub duplicated: u64,
@@ -247,7 +367,10 @@ pub struct Pipeline {
     t0: Instant,
     video_tx: Option<SyncSender<(u32, Vec<u8>)>>,
     audio_tx: Option<SyncSender<(Instant, Vec<u8>)>>,
-    got_keyframe: AtomicBool,
+    got_keyframe: Arc<AtomicBool>,
+    /// Last time a real PS5 frame went to ffmpeg (the filler watches it).
+    last_real: Arc<Mutex<Instant>>,
+    slate: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -296,24 +419,30 @@ impl Pipeline {
             None
         };
 
-        if let Mode::Live { url } = mode {
+        if let Mode::Live { url, kbps } = mode {
             let (w, h) = quality.size();
             let fps = quality.fps();
             args.extend(["-map", "0:v:0", "-map", "1:a:0"].map(String::from));
             args.extend(["-vf".into(), format!("scale={w}:{h}:flags=bicubic,format=yuv420p")]);
             args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), fps.to_string()]);
-            args.extend(encoder.args(quality.upload_bitrate_kbps(), fps));
+            args.extend(encoder.args(*kbps, fps));
             args.extend(
                 ["-af".to_string(), "aresample=async=1000".to_string()]);
             args.extend(["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"].map(String::from));
             args.extend(["-f", "flv", "-flvflags", "no_duration_filesize"].map(String::from));
+            if url.contains("://") {
+                // Give up (and let the app reconnect) if Facebook stops taking
+                // data for 10 s, instead of hanging forever on a dead socket.
+                args.extend(["-rw_timeout", "10000000"].map(String::from));
+            }
             args.push(url.clone());
         }
 
-        // Preview output (always last, so progress stats describe the Facebook output when live).
-        args.extend(["-map".into(), "0:v:0".into()]);
-        args.extend(["-vf".into(), format!("fps=30,scale={PREVIEW_W}:{PREVIEW_H}:flags=lanczos")]);
-        args.extend(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"].map(String::from));
+        if !live {
+            args.extend(["-map".into(), "0:v:0".into()]);
+            args.extend(["-vf".into(), format!("fps=30,scale={PREVIEW_W}:{PREVIEW_H}:flags=lanczos")]);
+            args.extend(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"].map(String::from));
+        }
 
         let mut child = command(ffmpeg)
             .args(&args)
@@ -331,7 +460,8 @@ impl Pipeline {
         let mut threads = Vec::new();
 
         // Video → stdin, as FLV with each frame's arrival time.
-        let (video_tx, video_rx) = sync_channel::<(u32, Vec<u8>)>(120);
+        // ~10 s of video: room for the few seconds Facebook takes to answer.
+        let (video_tx, video_rx) = sync_channel::<(u32, Vec<u8>)>(600);
         let mut stdin = child.stdin.take().unwrap();
         threads.push(std::thread::spawn(move || {
             let mut writer = flv::VideoWriter::default();
@@ -379,12 +509,37 @@ impl Pipeline {
         let stderr = child.stderr.take().unwrap();
         threads.push(std::thread::spawn(move || stderr_thread(stderr, stats, log)));
 
+        let got_keyframe = Arc::new(AtomicBool::new(false));
+        let last_real = Arc::new(Mutex::new(Instant::now()));
+        let slate: Arc<Mutex<Option<Arc<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+
+        // Live only: if the PS5's video stops for over a second, keep Facebook
+        // fed with the reconnect card (30 fps) until real video is back.
+        if live {
+            let (tx, stop, got_keyframe, last_real, slate) =
+                (video_tx.clone(), stop.clone(), got_keyframe.clone(), last_real.clone(), slate.clone());
+            threads.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(33));
+                    if last_real.lock().unwrap().elapsed() < Duration::from_millis(1000) {
+                        continue;
+                    }
+                    let Some(card) = slate.lock().unwrap().clone() else { continue };
+                    // Real video must restart from a keyframe after the card.
+                    got_keyframe.store(false, Ordering::Relaxed);
+                    let _ = tx.try_send((t0.elapsed().as_millis() as u32, card.to_vec()));
+                }
+            }));
+        }
+
         Ok(Pipeline {
             child,
             t0,
             video_tx: Some(video_tx),
             audio_tx,
-            got_keyframe: AtomicBool::new(false),
+            got_keyframe,
+            last_real,
+            slate,
             stop,
             threads,
         })
@@ -411,7 +566,10 @@ impl Pipeline {
         let data = data.unwrap_or_else(|| annexb.to_vec());
         let ms = self.t0.elapsed().as_millis() as u32;
         match self.video_tx.as_ref().map(|tx| tx.try_send((ms, data))) {
-            Some(Ok(())) => true,
+            Some(Ok(())) => {
+                *self.last_real.lock().unwrap() = Instant::now();
+                true
+            }
             Some(Err(TrySendError::Full(_))) => {
                 // ffmpeg is falling behind: restart from the next keyframe.
                 self.got_keyframe.store(false, Ordering::Relaxed);
@@ -429,6 +587,11 @@ impl Pipeline {
             }
             let _ = tx.try_send((Instant::now(), bytes));
         }
+    }
+
+    /// Gives a live pipeline the reconnect card to show during PS5 dropouts.
+    pub fn set_slate(&self, card: Arc<Vec<u8>>) {
+        *self.slate.lock().unwrap() = Some(card);
     }
 
     pub fn waiting_for_keyframe(&self) -> bool {
@@ -485,9 +648,13 @@ mod tests {
     }
 
     fn ps5_like_stream(ffmpeg: &Path, dir: &Path, secs: u32) -> Vec<Vec<u8>> {
-        let src = dir.join(format!("ps5-{secs}s.h264"));
+        ps5_like_stream_sized(ffmpeg, dir, secs, "1920x1080")
+    }
+
+    fn ps5_like_stream_sized(ffmpeg: &Path, dir: &Path, secs: u32, size: &str) -> Vec<Vec<u8>> {
+        let src = dir.join(format!("ps5-{secs}s-{size}.h264"));
         let ok = command(ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=s=1920x1080:r=60:d={secs}")])
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=s={size}:r=60:d={secs}")])
             .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60"])
             .args(["-bsf:v", "h264_metadata=aud=insert", "-f", "h264"])
             .arg(&src)
@@ -496,6 +663,105 @@ mod tests {
             .success();
         assert!(ok, "generating test video failed");
         split_access_units(&std::fs::read(&src).unwrap())
+    }
+
+    /// The PS5 goes quiet for 6 s mid-stream (Wi-Fi dropout). The live output
+    /// must keep running on the reconnect card, then take real video again.
+    #[test]
+    #[ignore]
+    fn ps5_dropout_keeps_live_output_going() {
+        let ffmpeg = find_ffmpeg("").expect("ffmpeg on PATH");
+        let dir = std::env::temp_dir().join("consolecast-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let card = make_slate(&ffmpeg, 1920, 1080).expect("reconnect card");
+        std::fs::write(dir.join("slate.h264"), &card).unwrap();
+        let aus = ps5_like_stream(&ffmpeg, &dir, 4);
+        let aus720 = ps5_like_stream_sized(&ffmpeg, &dir, 4, "1280x720");
+        let out = dir.join("dropout.flv");
+        let _ = std::fs::remove_file(&out);
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000 }, Quality::P1080_60, detect_encoder(&ffmpeg),
+            (2, 48_000), Arc::new(Mutex::new(Preview::default())), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
+        p.set_slate(Arc::new(card));
+        let silence = vec![0i16; 480 * 2];
+        let start = Instant::now();
+        let audio = std::cell::Cell::new(0u32);
+        let feed = |p: &Pipeline, frames: &[Vec<u8>], from: Duration| {
+            for (n, au) in frames.iter().enumerate() {
+                let due = start + from + Duration::from_micros(n as u64 * 16_667);
+                while Instant::now() < due {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                while audio.get() * 10 < start.elapsed().as_millis() as u32 {
+                    p.send_audio(&silence);
+                    audio.set(audio.get() + 1);
+                }
+                p.send_video(au, None);
+            }
+        };
+        feed(&p, &aus[..180], Duration::ZERO); // 3 s of video
+        let before = stats.lock().unwrap().frames;
+        // 6 s dropout: no video, audio keeps coming (the PS5 is gone, but ffmpeg's audio input stays open).
+        while start.elapsed() < Duration::from_secs(9) {
+            std::thread::sleep(Duration::from_millis(10));
+            while audio.get() * 10 < start.elapsed().as_millis() as u32 {
+                p.send_audio(&silence);
+                audio.set(audio.get() + 1);
+            }
+        }
+        let during = stats.lock().unwrap().frames;
+        // PS5 is back: its stream restarts with a keyframe (frame 0 of the test clip).
+        // It comes back one quality level lower, at 720p (automatic quality).
+        feed(&p, &aus720[..180], Duration::from_secs(9));
+        std::thread::sleep(Duration::from_millis(500));
+        let after = stats.lock().unwrap().frames;
+        let exited = stats.lock().unwrap().exited.clone();
+        drop(p);
+        let dur = probe(&ffmpeg, &out, &["-show_entries", "format=duration", "-of", "csv=p=0"]);
+        eprintln!("frames: before gap {before}, end of gap {during}, after {after}; file duration {dur} s; exited {exited:?}");
+        assert!(exited.is_none(), "ffmpeg exited: {exited:?}");
+        assert!(during - before > 250, "output stalled during the dropout ({before} -> {during})");
+        assert!(after - during > 120, "real video didn't come back ({during} -> {after})");
+        assert!(dur.parse::<f64>().unwrap_or(0.0) > 11.0, "file only {dur} s long");
+    }
+
+    /// A server that accepts the connection but never answers (what a dead
+    /// Facebook socket looks like): ffmpeg must give up on its own within
+    /// ~10 s so the app can reconnect, not hang "live" forever.
+    #[test]
+    #[ignore]
+    fn dead_server_makes_ffmpeg_exit() {
+        let ffmpeg = find_ffmpeg("").expect("ffmpeg on PATH");
+        let dir = std::env::temp_dir().join("consolecast-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let aus = ps5_like_stream(&ffmpeg, &dir, 2);
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let hold = std::thread::spawn(move || {
+            let conns: Vec<_> = server.incoming().take(1).collect();
+            std::thread::sleep(Duration::from_secs(25));
+            drop(conns);
+        });
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let url = format!("rtmp://127.0.0.1:{port}/rtmp/test-key");
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url, kbps: 8_000 }, Quality::P1080_60, Encoder::X264, (2, 48_000),
+            Arc::new(Mutex::new(Preview::default())), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
+        let start = Instant::now();
+        let silence = vec![0i16; 480 * 2];
+        let mut n = 0;
+        while stats.lock().unwrap().exited.is_none() && start.elapsed() < Duration::from_secs(20) {
+            p.send_video(&aus[n % aus.len()], None);
+            p.send_audio(&silence);
+            n += 1;
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let took = start.elapsed();
+        let exited = stats.lock().unwrap().exited.clone();
+        drop(p);
+        let _ = hold.join();
+        eprintln!("exited after {:.1} s: {exited:?}", took.as_secs_f32());
+        assert!(matches!(exited, Some(Err(_))), "ffmpeg never gave up on the dead server");
+        assert!(took < Duration::from_secs(16), "took {:.1} s", took.as_secs_f32());
     }
 
     /// The Go live sequence: preview running, then a Live pipeline replaces it
@@ -542,7 +808,7 @@ mod tests {
 
         let live_stats = Arc::new(Mutex::new(Stats::default()));
         let encoder = detect_encoder(&ffmpeg);
-        let live = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into() }, Quality::P1080_60, encoder, (2, 48_000), preview.clone(), live_stats.clone(), log).unwrap();
+        let live = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000 }, Quality::P1080_60, encoder, (2, 48_000), preview.clone(), live_stats.clone(), log).unwrap();
         std::thread::spawn(move || drop(prev));
 
         for (n, au) in frames {
@@ -565,76 +831,9 @@ mod tests {
         assert_eq!(v, "h264,1920,1080");
     }
 
-    /// The window's preview is drawn on the UI thread, which macOS slows down
-    /// when the window is hidden (App Nap). If reading preview frames waits on
-    /// the UI, ffmpeg's preview output blocks and takes the Facebook output
-    /// with it: the stream froze and Facebook dropped it. Simulates a UI that
-    /// holds the preview for a second at a time. Uses a local RTMP receiver.
-    #[test]
-    #[ignore]
-    fn slow_ui_does_not_stall_live() {
-        let ffmpeg = find_ffmpeg("").expect("ffmpeg on PATH");
-        let dir = std::env::temp_dir().join("consolecast-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let secs = 10;
-        let aus = ps5_like_stream(&ffmpeg, &dir, secs);
-        let url = "rtmp://127.0.0.1:19353/rtmp/test-key";
-        let mut server = command(&ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-listen", "1", "-i", url, "-c", "copy", "-f", "null", "-"])
-            .spawn()
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(800));
-        let preview = Arc::new(Mutex::new(Preview::default()));
-        let stats = Arc::new(Mutex::new(Stats::default()));
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into() }, Quality::P1080_60, detect_encoder(&ffmpeg), (2, 48_000), preview.clone(), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
-
-        let done = Arc::new(AtomicBool::new(false));
-        let slow_ui = {
-            let (preview, done) = (preview.clone(), done.clone());
-            std::thread::spawn(move || {
-                while !done.load(Ordering::Relaxed) {
-                    let guard = preview.lock().unwrap();
-                    std::thread::sleep(Duration::from_millis(1000));
-                    drop(guard);
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            })
-        };
-
-        let start = Instant::now();
-        let chunk = vec![0i16; 480 * 2];
-        let mut drops = 0;
-        for (n, au) in aus.iter().enumerate() {
-            let due = start + Duration::from_micros(n as u64 * 16_667);
-            while Instant::now() < due {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            if !p.send_video(au, None) {
-                drops += 1;
-            }
-            if n % 5 == 0 {
-                for _ in 0..8 {
-                    p.send_audio(&chunk);
-                }
-            }
-        }
-        done.store(true, Ordering::Relaxed);
-        slow_ui.join().unwrap();
-        let (dropped, duplicated, frames) = { let s = stats.lock().unwrap(); (s.dropped, s.duplicated, s.frames) };
-        let previews = preview.lock().unwrap().seq;
-        drop(p);
-        let _ = server.kill();
-        let _ = server.wait();
-        eprintln!("ConsoleCast drops: {drops}, ffmpeg dropped: {dropped}, duplicated: {duplicated}, frames: {frames}, preview frames: {previews}");
-        assert_eq!(drops, 0, "the live stream stalled behind the slow preview");
-        let limit = (secs * 60 / 50) as u64;
-        assert!(dropped + duplicated <= limit, "ffmpeg dropped {dropped} and duplicated {duplicated} frames (limit {limit})");
-        assert!(previews > 5, "the preview should still update ({previews} frames)");
-    }
-
-    /// When the server closes the connection mid-stream, ffmpeg keeps running
-    /// for the preview output; the pipeline must still report the failure so
-    /// the app stops showing "live". Uses a local RTMP receiver.
+    /// When the server closes the connection mid-stream, the pipeline must
+    /// report the failure quickly so the app reconnects. Uses a local RTMP
+    /// receiver.
     #[test]
     #[ignore]
     fn server_closing_the_stream_is_reported() {
@@ -650,7 +849,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(800));
         let preview = Arc::new(Mutex::new(Preview::default()));
         let stats = Arc::new(Mutex::new(Stats::default()));
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into() }, Quality::P1080_60, detect_encoder(&ffmpeg), (2, 48_000), preview, stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000 }, Quality::P1080_60, detect_encoder(&ffmpeg), (2, 48_000), preview, stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
         let start = Instant::now();
         let chunk = vec![0i16; 480 * 2];
         let mut killed_at = None;
@@ -710,7 +909,7 @@ mod tests {
         let preview = Arc::new(Mutex::new(Preview::default()));
         let stats = Arc::new(Mutex::new(Stats::default()));
         let encoder = detect_encoder(&ffmpeg);
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into() }, Quality::P1080_60, encoder, (2, 48_000), preview, stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000 }, Quality::P1080_60, encoder, (2, 48_000), preview, stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
 
         let start = Instant::now();
         let chunk = vec![0i16; 480 * 2]; // 10 ms of stereo
@@ -753,6 +952,73 @@ mod tests {
         assert!(video_packets >= (secs * 60 * 9 / 10), "only {video_packets} video frames reached the server");
     }
 
+    /// Going live on two platforms: one ffmpeg each, at its own bitrate.
+    /// Platform B's server goes away after 3 s; its ffmpeg must exit on its
+    /// own while platform A keeps receiving the whole stream. Both are local
+    /// RTMP receivers (ffmpeg -listen), never a real platform.
+    #[test]
+    #[ignore]
+    fn one_platform_dropping_leaves_the_other_live() {
+        let ffmpeg = find_ffmpeg("").expect("ffmpeg on PATH");
+        let dir = std::env::temp_dir().join("consolecast-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let aus = ps5_like_stream(&ffmpeg, &dir, 10);
+        let listen = |port: u16, out: &Path| {
+            let _ = std::fs::remove_file(out);
+            command(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/app/key"), "-c", "copy", "-f", "flv"])
+                .arg(out)
+                .spawn()
+                .unwrap()
+        };
+        let (a_out, b_out) = (dir.join("platform-a.flv"), dir.join("platform-b.flv"));
+        let mut a_server = listen(19361, &a_out);
+        let mut b_server = listen(19362, &b_out);
+        std::thread::sleep(Duration::from_millis(800));
+
+        let encoder = detect_encoder(&ffmpeg);
+        let preview = Arc::new(Mutex::new(Preview::default()));
+        let start_out = |port: u16, kbps: u32, stats: &Arc<Mutex<Stats>>| {
+            let name = format!("platform {port}");
+            Pipeline::start(&ffmpeg, &Mode::Live { url: format!("rtmp://127.0.0.1:{port}/app/key"), kbps }, Quality::P1080_60, encoder, (2, 48_000),
+                preview.clone(), stats.clone(), Arc::new(move |l| eprintln!("[{name}] {l}"))).unwrap()
+        };
+        let (a_stats, b_stats) = (Arc::new(Mutex::new(Stats::default())), Arc::new(Mutex::new(Stats::default())));
+        let a = start_out(19361, 8_000, &a_stats);
+        let b = start_out(19362, 6_000, &b_stats);
+
+        let start = Instant::now();
+        let silence = vec![0i16; 480 * 2];
+        let mut b_exit_at = None;
+        for (n, au) in aus.iter().enumerate() {
+            let due = start + Duration::from_micros(n as u64 * 16_667);
+            while Instant::now() < due {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if n == 180 {
+                let _ = b_server.kill(); // platform B goes away
+            }
+            for p in [&a, &b] {
+                p.send_video(au, None);
+                p.send_audio(&silence);
+            }
+            if b_exit_at.is_none() && b_stats.lock().unwrap().exited.is_some() {
+                b_exit_at = Some(start.elapsed());
+            }
+            assert!(a_stats.lock().unwrap().exited.is_none(), "platform A stopped at frame {n}");
+        }
+        let a_frames = a_stats.lock().unwrap().frames;
+        drop(a);
+        drop(b);
+        let _ = a_server.wait();
+        let _ = b_server.wait();
+        eprintln!("A frames={a_frames}, B exited after {b_exit_at:?}: {:?}", b_stats.lock().unwrap().exited);
+        assert!(b_exit_at.is_some(), "platform B's ffmpeg never noticed its server was gone");
+        assert!(a_frames > 500, "platform A only encoded {a_frames} frames");
+        let dur = probe(&ffmpeg, &a_out, &["-show_entries", "format=duration", "-of", "csv=p=0"]);
+        assert!(dur.parse::<f64>().unwrap_or(0.0) > 9.0, "platform A got only {dur} s");
+    }
+
     /// Feeds 6 s of synthetic 1080p60 "PS5" video + silence through the real
     /// Live pipeline into an FLV file and checks it matches Facebook's specs.
     /// Needs ffmpeg/ffprobe on PATH: `cargo test -- --ignored`.
@@ -784,7 +1050,7 @@ mod tests {
         let encoder = detect_encoder(&ffmpeg);
         let p = Pipeline::start(
             &ffmpeg,
-            &Mode::Live { url: out.to_string_lossy().into_owned() },
+            &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000 },
             Quality::P1080_60,
             encoder,
             (2, 48_000),
@@ -841,7 +1107,7 @@ mod tests {
         for w in key_times.windows(2) {
             assert!((w[1] - w[0] - 2.0).abs() < 0.1, "keyframe gap {:.2}s", w[1] - w[0]);
         }
-        assert!(preview_frames > 30, "preview produced only {preview_frames} frames");
+        assert_eq!(preview_frames, 0, "live pipelines leave the preview to the preview pipeline");
     }
 }
 
@@ -929,7 +1195,20 @@ fn stderr_thread(stderr: impl Read, stats: Arc<Mutex<Stats>>, log: LogFn) {
             let mut s = stats.lock().unwrap();
             let handled = match k {
                 "frame" => {
-                    s.frames = v.parse().unwrap_or(s.frames);
+                    let f = v.parse().unwrap_or(s.frames);
+                    if f > s.frames || s.last_progress.is_none() {
+                        s.last_progress = Some(Instant::now());
+                    }
+                    s.frames = f;
+                    let now = Instant::now();
+                    match s.frame_mark {
+                        Some((t, prev)) if now.duration_since(t) >= Duration::from_millis(900) => {
+                            s.fps_now = f.saturating_sub(prev) as f32 / now.duration_since(t).as_secs_f32();
+                            s.frame_mark = Some((now, f));
+                        }
+                        Some(_) => {}
+                        None => s.frame_mark = Some((now, f)),
+                    }
                     true
                 }
                 "fps" => {
@@ -937,12 +1216,26 @@ fn stderr_thread(stderr: impl Read, stats: Arc<Mutex<Stats>>, log: LogFn) {
                     true
                 }
                 "bitrate" => {
-                    let kbps = v.trim_end_matches("kbits/s").parse().unwrap_or(0.0);
-                    s.bitrate_kbps = kbps;
-                    if s.live {
-                        s.bitrate_history.push_back(kbps);
-                        while s.bitrate_history.len() > 60 {
-                            s.bitrate_history.pop_front();
+                    s.bitrate_kbps = v.trim_end_matches("kbits/s").parse().unwrap_or(0.0);
+                    true
+                }
+                "total_size" => {
+                    if let Ok(size) = v.parse::<u64>() {
+                        let now = Instant::now();
+                        match s.size_mark {
+                            Some((t, prev)) if now.duration_since(t) >= Duration::from_millis(900) => {
+                                let kbps = size.saturating_sub(prev) as f32 * 8.0 / 1000.0 / now.duration_since(t).as_secs_f32();
+                                s.upload_kbps = kbps;
+                                s.size_mark = Some((now, size));
+                                if s.live {
+                                    s.bitrate_history.push_back(kbps);
+                                    while s.bitrate_history.len() > 60 {
+                                        s.bitrate_history.pop_front();
+                                    }
+                                }
+                            }
+                            Some(_) => {}
+                            None => s.size_mark = Some((now, size)),
                         }
                     }
                     true
@@ -959,7 +1252,7 @@ fn stderr_thread(stderr: impl Read, stats: Arc<Mutex<Stats>>, log: LogFn) {
                     s.speed = v.trim_end_matches('x').parse().unwrap_or(0.0);
                     true
                 }
-                "out_time_us" | "out_time_ms" | "out_time" | "total_size" | "progress"
+                "out_time_us" | "out_time_ms" | "out_time" | "progress"
                 | "stream_0_0_q" | "stream_1_0_q" => true,
                 _ => k.starts_with("stream_"),
             };

@@ -6,6 +6,7 @@ mod app;
 mod chiaki;
 mod config;
 mod cpuid;
+mod discovery;
 mod ffi;
 mod flv;
 mod h264;

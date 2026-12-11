@@ -81,7 +81,7 @@ static void regist_cb(ChiakiRegistEvent *event, void *user)
 	}
 }
 
-int lb_regist(const char *host, const uint8_t account_id[8], uint32_t pin,
+int lb_regist(const char *host, const uint8_t account_id[8], uint32_t pin, int ps5,
 		lb_log_cb log_cb, void *log_user, lb_registered *out)
 {
 	ChiakiLog log;
@@ -89,10 +89,11 @@ int lb_regist(const char *host, const uint8_t account_id[8], uint32_t pin,
 
 	ChiakiRegistInfo info;
 	memset(&info, 0, sizeof(info));
-	info.target = CHIAKI_TARGET_PS5_1;
+	// PS4s on system software 7.0 or later pair with the account id, like a PS5.
+	info.target = ps5 ? CHIAKI_TARGET_PS5_1 : CHIAKI_TARGET_PS4_10;
 	info.host = host;
 	info.broadcast = false;
-	info.psn_online_id = NULL; // PS5 uses the account id only
+	info.psn_online_id = NULL; // the account id is enough for PS5 and PS4 7.0+
 	memcpy(info.psn_account_id, account_id, CHIAKI_PSN_ACCOUNT_ID_SIZE);
 	info.pin = pin;
 	info.console_pin = 0;
@@ -190,7 +191,7 @@ lb_session *lb_session_start(const lb_connect *c, const lb_callbacks *cb, int *e
 
 	ChiakiConnectInfo info;
 	memset(&info, 0, sizeof(info));
-	info.ps5 = true;
+	info.ps5 = c->ps5 != 0;
 	info.host = c->host;
 	memcpy(info.regist_key, c->regist_key, sizeof(info.regist_key));
 	memcpy(info.morning, c->rp_key, sizeof(info.morning));

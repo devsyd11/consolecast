@@ -1,17 +1,20 @@
 # ConsoleCast
 
-Stream your PS5 to **Facebook Live in 1080p**, without a capture card.
+Stream your PS5 in 1080p to **Facebook Live, Twitch, YouTube, Kick** or any
+RTMP server (one or several at once), without a capture card.
 
 ConsoleCast connects to your PS5 with Remote Play, the same way the official
-PS Remote Play app does. It re-encodes the picture to Facebook's recommended
-settings on your GPU and sends it to Facebook Live. It runs on **Windows** and
-**macOS**. You keep playing on your TV
+PS Remote Play app does. It re-encodes the picture on your GPU and sends it to
+every platform you turned on, each at that platform's own bitrate (Twitch is
+capped at its 6 Mbps limit). If one platform drops, the others stay live.
+It runs on **Windows** and **macOS**. You keep playing on your TV
 with your controller as usual.
 
 ![ConsoleCast's Stream screen](docs-screenshot-main.png)
 
 ```
-PS5 ──Remote Play (H.264 1080p60 + Opus)──▶ ConsoleCast ──ffmpeg (NVENC / VideoToolbox, AAC)──▶ rtmps://live-api-s.facebook.com
+PS5 ──Remote Play (H.264 1080p60 + Opus)──▶ ConsoleCast ──ffmpeg (NVENC / VideoToolbox, AAC)──▶ Facebook / Twitch / YouTube / Kick / RTMP
+                                                                                (one ffmpeg per platform)
 ```
 
 > **Unofficial.** ConsoleCast is not affiliated with, made by or endorsed by
@@ -48,11 +51,23 @@ You also need **ffmpeg**:
    - Type the PS5's IP address and the 8-digit code into ConsoleCast and click
      **Pair PS5**.
 2. **Go live.**
-   - Paste your Facebook stream key from **Live Producer → Streaming software**.
-   - Pick **1080p60**, then click **Connect PS5**.
+   - Open **Destinations** (the globe in the sidebar) and paste the stream
+     key for each platform you use:
+     - Facebook: **Live Producer → Streaming software**
+     - Twitch: **Creator Dashboard → Settings → Stream**
+     - YouTube: **YouTube Studio → Create → Go live**
+     - Kick: **Dashboard → Settings → Stream URL & Key** (paste both)
+     - Custom RTMP: any `rtmp://` or `rtmps://` address
+   - Turn on the platforms you want, pick **1080p60**, then click **Connect PS5**.
    - Wait for the **Ready check** to show 4 of 4, then click **Go live**.
-   - In Facebook's Live Producer, press **Go live** there too to make the
-     video public.
+   - On Facebook, press **Go live** in Live Producer too to make the video
+     public.
+
+**More than one PS5?** Open **Consoles** (the gamepad in the sidebar) and use
+**Add a PS5** for each one. Pick the one to stream from there. ConsoleCast
+shows whether each PS5 is ready or in rest mode, can wake one from rest mode
+(turn on *Enable Turning On PS5 from Network* in the PS5's Power Saving
+settings), and follows a PS5 that gets a new IP address from your router.
 
 Settings are saved in `config.json` and the log of the last run in
 `consolecast.log` (stream keys are hidden), in:
@@ -67,8 +82,9 @@ Settings → Privacy & Security → Local Network**.
 
 ### Tips
 
-- Use wired Ethernet for both the PS5 and the computer, and have at least 10 Mbps of
-  upload for 1080p60 (the stream uses 8 Mbps).
+- Use wired Ethernet for both the PS5 and the computer. Each platform adds its
+  own upload (8 Mbps at 1080p60, 6 Mbps for Twitch); keep your upload about
+  1.5× the total shown on the Destinations screen.
 - The PSN account you pair with must be a user on that PS5. It can be a second
   account, not the one you play on.
 - Facebook may mute or cut streams that play copyrighted music. Turn off
@@ -149,7 +165,9 @@ right-click it and choose **Open** the first time.
 | `csrc/lb_shim.c` | Small C layer over libchiaki (pairing and session) |
 | `src/chiaki.rs` | Safe Rust wrapper around the shim |
 | `src/psn.rs` | One-time PSN account ID lookup (OAuth code exchange) |
-| `src/streamer.rs` | ffmpeg pipeline: preview, then hardware H.264 (NVENC/AMF/QSV or VideoToolbox) + AAC to Facebook RTMPS |
+| `src/discovery.rs` | Finds PS5s on the network (ready / rest mode) and wakes them |
+| `src/streamer.rs` | ffmpeg pipelines: the preview, and one hardware H.264 (NVENC/AMF/QSV or VideoToolbox) + AAC RTMP(S) output per platform |
+| `src/flv.rs` | macOS: wraps the PS5's video in FLV with arrival timestamps for ffmpeg |
 | `src/h264.rs` | Reads the stream's resolution, to confirm the PS5 really sends 1080p |
 | `src/app.rs` | The egui window: pairing, ready and live screens |
 | `scripts/build-deps.ps1` | Windows: builds libchiaki and its C dependencies |
