@@ -262,6 +262,182 @@ pub struct Config {
     pub quality: Quality,
     /// Optional full path to ffmpeg.exe; empty = next to the app, then PATH.
     pub ffmpeg_path: String,
+    pub camera: CameraSettings,
+    pub mic: MicSettings,
+}
+/// The look around the webcam picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FrameStyle {
+    None,
+    #[default]
+    Neon,
+    Hud,
+    Circle,
+    Glitch,
+    Arcade,
+    Esports,
+    /// The user's own PNG (`CameraSettings::custom_frame`).
+    Custom,
+}
+
+impl FrameStyle {
+    pub const ALL: [FrameStyle; 8] = [
+        FrameStyle::None,
+        FrameStyle::Neon,
+        FrameStyle::Hud,
+        FrameStyle::Circle,
+        FrameStyle::Glitch,
+        FrameStyle::Arcade,
+        FrameStyle::Esports,
+        FrameStyle::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FrameStyle::None => "None",
+            FrameStyle::Neon => "Neon",
+            FrameStyle::Hud => "Gamer HUD",
+            FrameStyle::Circle => "Circle",
+            FrameStyle::Glitch => "Glitch",
+            FrameStyle::Arcade => "Arcade",
+            FrameStyle::Esports => "Esports",
+            FrameStyle::Custom => "My PNG",
+        }
+    }
+
+    /// Whether the gamertag plate can be shown with this frame.
+    pub fn has_tag(self) -> bool {
+        !matches!(self, FrameStyle::None | FrameStyle::Custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    #[default]
+    BottomLeft,
+    BottomRight,
+}
+
+impl Corner {
+    pub const ALL: [Corner; 4] = [
+        Corner::TopLeft,
+        Corner::TopRight,
+        Corner::BottomLeft,
+        Corner::BottomRight,
+    ];
+    pub fn top(self) -> bool {
+        matches!(self, Corner::TopLeft | Corner::TopRight)
+    }
+    pub fn left(self) -> bool {
+        matches!(self, Corner::TopLeft | Corner::BottomLeft)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CamSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl CamSize {
+    pub const ALL: [CamSize; 3] = [CamSize::Small, CamSize::Medium, CamSize::Large];
+    pub fn label(self) -> &'static str {
+        match self {
+            CamSize::Small => "S",
+            CamSize::Medium => "M",
+            CamSize::Large => "L",
+        }
+    }
+}
+
+/// Built-in frame colours.
+pub const ACCENTS: [[u8; 3]; 6] = [
+    [0xC5, 0xF0, 0x4A],
+    [0x22, 0xD3, 0xEE],
+    [0xF4, 0x72, 0xB6],
+    [0xFB, 0x92, 0x3C],
+    [0xA7, 0x8B, 0xFA],
+    [0xF4, 0xF4, 0xF5],
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraSettings {
+    pub enabled: bool,
+    /// The webcam's DirectShow name, as ffmpeg lists it.
+    pub device: String,
+    pub frame: FrameStyle,
+    pub accent: [u8; 3],
+    pub gamertag: String,
+    pub second_line: String,
+    pub show_tag: bool,
+    /// Neon and circle frames glow brighter while the mic hears you.
+    pub glow_on_talk: bool,
+    pub corner: Corner,
+    pub size: CamSize,
+    /// Frames the user added (copies in %APPDATA%\ConsoleCast\frames).
+    pub custom_frames: Vec<String>,
+    /// The one used by `FrameStyle::Custom`.
+    pub custom_frame: String,
+}
+
+impl Default for CameraSettings {
+    fn default() -> Self {
+        CameraSettings {
+            enabled: false,
+            device: String::new(),
+            frame: FrameStyle::Neon,
+            accent: ACCENTS[0],
+            gamertag: String::new(),
+            second_line: String::new(),
+            show_tag: true,
+            glow_on_talk: true,
+            corner: Corner::BottomLeft,
+            size: CamSize::Medium,
+            custom_frames: Vec::new(),
+            custom_frame: String::new(),
+        }
+    }
+}
+
+impl CameraSettings {
+    pub fn frames_dir() -> PathBuf {
+        Config::path().with_file_name("frames")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MicSettings {
+    pub enabled: bool,
+    pub device: String,
+    /// 0..2 (1 = as recorded).
+    pub volume: f32,
+    /// Console game audio, 0..1.
+    pub game_volume: f32,
+    pub noise_suppression: bool,
+    /// Lower the game audio while you talk.
+    pub duck: bool,
+    /// Holds your voice back to line up with the console's picture.
+    pub delay_ms: u32,
+}
+
+impl Default for MicSettings {
+    fn default() -> Self {
+        MicSettings {
+            enabled: false,
+            device: String::new(),
+            volume: 1.0,
+            game_volume: 1.0,
+            noise_suppression: true,
+            duck: false,
+            delay_ms: 120,
+        }
+    }
 }
 
 /// The app was called LiveBridge before. Copies its settings (PS5 pairing,

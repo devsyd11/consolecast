@@ -65,6 +65,22 @@ settings), and follows a PS5 that gets a new IP address from your router.
 Settings are saved in `%APPDATA%\ConsoleCast\config.json` and the log of the
 last run in `%APPDATA%\ConsoleCast\consolecast.log` (stream keys are hidden).
 
+**Camera & mic.** Open **Camera & mic** (the camera in the sidebar):
+
+- Turn on **Camera**, pick your webcam and a frame: Neon, Gamer HUD,
+  Circle, Glitch, Arcade or Esports, in one of six colours, with your
+  gamertag (and an optional second line) on a name plate. Choose the corner
+  and size (S/M/L) of the camera.
+- **My PNG** uses your own frame: add a PNG with a see-through middle (or drop
+  one on the window) and ConsoleCast fits your camera into the see-through
+  part. Frames are kept in `%APPDATA%\ConsoleCast\frames`.
+- Turn on **Microphone** and pick it. Your voice is mixed with the game audio
+  for every platform. Noise suppression, lowering the game while you talk and
+  a voice delay (to line up with the console's picture) are on the same
+  screen. **Ctrl + Alt + M** mutes and unmutes the mic, even from another app.
+- While live, the frame, colour and gamertag change right away; the corner
+  and size apply the next time you go live.
+
 ### Tips
 
 - Use wired Ethernet for both the PS5 and the PC. Each platform adds its own

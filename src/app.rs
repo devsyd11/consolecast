@@ -1,12 +1,14 @@
 //! The window: pairing wizard, "ready to go live" screen and the live screen.
 //! Visual design follows the "Modern redesign" row of the mockup canvas.
 
+use crate::capture::{self, MicBus};
 use crate::chiaki::{self, LogLevel, Pairing, Session, SessionEvent, SessionSink, VideoProfile};
-use crate::config::{self, Config, Platform, Quality};
+use crate::config::{self, CamSize, Config, Corner, FrameStyle, Platform, Quality, ACCENTS};
 use crate::discovery::{self, Found};
 use crate::h264;
 use crate::psn;
 use crate::streamer::{self, Encoder, Mode, Pipeline, Preview, Stats, PREVIEW_H, PREVIEW_W};
+use crate::studio::Studio;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -167,6 +169,8 @@ struct Hub {
     hide_until: Mutex<Option<Instant>>,
     /// The "Reconnecting to the console" keyframe for this size, made once.
     slate: Mutex<Option<((u32, u32), Arc<Vec<u8>>)>>,
+    /// The microphone, mixed into the game audio of every live stream.
+    mic: Arc<MicBus>,
     log_file: Mutex<Option<std::fs::File>>,
 }
 
@@ -200,6 +204,7 @@ impl Hub {
             bad_moments: Mutex::new(VecDeque::new()),
             hide_until: Mutex::new(None),
             slate: Mutex::new(None),
+            mic: Arc::new(MicBus::default()),
             log_file: Mutex::new(log_file),
         }
     }
@@ -357,7 +362,14 @@ impl SessionSink for Hub {
         if peak > prev {
             self.audio_peak.store(peak.to_bits(), Ordering::Relaxed);
         }
-        for o in self.outputs.lock().unwrap().iter() {
+        let outputs = self.outputs.lock().unwrap();
+        if outputs.is_empty() {
+            return;
+        }
+        let fmt = *self.audio_fmt.lock().unwrap();
+        let mixed = self.mic.mix(pcm, fmt);
+        let pcm = mixed.as_deref().unwrap_or(pcm);
+        for o in outputs.iter() {
             o.pipe.send_audio(pcm);
         }
     }
@@ -388,6 +400,7 @@ impl SessionSink for Hub {
 enum Screen {
     Pairing,
     Main,
+    Studio,
     Destinations,
     Consoles,
 }
@@ -423,6 +436,15 @@ pub struct ConsoleCastApp {
     preview: Arc<Mutex<Preview>>,
     preview_seq: u64,
     texture: Option<egui::TextureHandle>,
+    /// Webcam, mic and frames.
+    studio: Studio,
+    cam_texture: Option<egui::TextureHandle>,
+    cam_seq: u64,
+    mic_meter: VecDeque<f32>,
+    /// The streams now running were started with the camera on.
+    live_cam: bool,
+    /// Camera / mic settings changed; saved once the mouse is let go.
+    settings_dirty: bool,
     logo: Option<egui::TextureHandle>,
     ffmpeg: Option<PathBuf>,
     encoder: Option<Task<Encoder>>,
@@ -471,6 +493,7 @@ impl ConsoleCastApp {
         let cfg = Config::load();
         let ctx = cc.egui_ctx.clone();
         let hub = Arc::new(Hub::new(ctx.clone()));
+        let studio = Studio::new(ctx.clone(), hub.mic.clone());
         let ffmpeg = streamer::find_ffmpeg(&cfg.ffmpeg_path);
         let encoder = ffmpeg.clone().map(|f| spawn_task(&ctx, move || Ok(streamer::detect_encoder(&f))));
         let net_check = Some(check_servers(&ctx, &cfg));
@@ -495,6 +518,12 @@ impl ConsoleCastApp {
             preview: Arc::new(Mutex::new(Preview::default())),
             preview_seq: 0,
             texture: None,
+            studio,
+            cam_texture: None,
+            cam_seq: 0,
+            mic_meter: VecDeque::from(vec![0.0; 24]),
+            live_cam: false,
+            settings_dirty: false,
             logo: None,
             ffmpeg,
             encoder,
@@ -651,6 +680,7 @@ impl ConsoleCastApp {
             return;
         }
         self.stop_outputs();
+        self.live_cam = self.cfg.camera.enabled;
         let mut started = Vec::new();
         let mut failed = Vec::new();
         for dest in chosen {
@@ -691,7 +721,8 @@ impl ConsoleCastApp {
             let hub = self.hub.clone();
             Arc::new(move |l| hub.push_log(format!("[{name}] {l}")))
         };
-        let mode = Mode::Live { url, kbps };
+        let cam = if self.live_cam { self.studio.overlay(&self.cfg.camera) } else { None };
+        let mode = Mode::Live { url, kbps, cam };
         let pipe = Pipeline::start(&ffmpeg, &mode, self.cfg.quality, encoder, audio, self.preview.clone(), stats.clone(), log)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(card) = self.slate_now(&ffmpeg) {
@@ -1008,9 +1039,39 @@ impl ConsoleCastApp {
             self.last_meter = Instant::now();
             let level = if self.session.is_some() { self.hub.take_audio_peak().sqrt() } else { 0.0 };
             self.meter.push_back(level);
-            while self.meter.len() > 8 {
+            while self.meter.len() > 24 {
                 self.meter.pop_front();
             }
+            let mic = if self.studio.mic_live() { self.studio.mic_bus.take_peak().sqrt() } else { 0.0 };
+            self.mic_meter.push_back(mic);
+            while self.mic_meter.len() > 24 {
+                self.mic_meter.pop_front();
+            }
+        }
+
+        if self.settings_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.settings_dirty = false;
+            self.save();
+        }
+
+        // Webcam and mic follow the settings; the framed webcam → texture.
+        self.studio.sync(self.ffmpeg.as_ref(), &self.cfg.camera, &self.cfg.mic);
+        let shows_cam = self.cfg.camera.enabled && matches!(self.screen, Screen::Main | Screen::Studio);
+        if shows_cam {
+            let sp = self.studio.sprite.lock().unwrap();
+            if sp.seq != self.cam_seq && sp.rgba.len() == (sp.w * sp.h * 4) as usize && sp.w > 0 {
+                self.cam_seq = sp.seq;
+                let img = egui::ColorImage::from_rgba_unmultiplied([sp.w as usize, sp.h as usize], &sp.rgba);
+                match &mut self.cam_texture {
+                    Some(t) => t.set(img, PREVIEW_TEXTURE),
+                    None => self.cam_texture = Some(ctx.load_texture("camera", img, PREVIEW_TEXTURE)),
+                }
+            }
+        } else if !self.cfg.camera.enabled {
+            self.cam_texture = None;
+        }
+        if shows_cam || (self.screen == Screen::Studio && self.cfg.mic.enabled) {
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
 
         // Preview frame → texture.
@@ -1051,6 +1112,7 @@ impl eframe::App for ConsoleCastApp {
                 match self.screen {
                     Screen::Pairing => self.pairing_screen(ui),
                     Screen::Main => self.main_screen(ui),
+                    Screen::Studio => self.studio_screen(ui),
                     Screen::Destinations => self.destinations_screen(ui),
                     Screen::Consoles => self.consoles_screen(ui),
                 }
@@ -1074,6 +1136,7 @@ impl eframe::App for ConsoleCastApp {
         self.stop_outputs();
         self.replace_pipeline(None);
         self.session.take();
+        self.studio.shutdown();
     }
 }
 
@@ -1082,6 +1145,7 @@ impl eframe::App for ConsoleCastApp {
 #[derive(Clone, Copy)]
 enum Icon {
     Stream,
+    Camera,
     Globe,
     Gamepad,
     Log,
@@ -1104,6 +1168,7 @@ impl ConsoleCastApp {
 
         let items = [
             (Icon::Stream, "Stream", self.screen == Screen::Main),
+            (Icon::Camera, "Camera & mic", self.screen == Screen::Studio),
             (Icon::Globe, "Destinations", self.screen == Screen::Destinations),
             (Icon::Gamepad, "Consoles", matches!(self.screen, Screen::Consoles | Screen::Pairing)),
             (Icon::Log, "Log", self.show_log),
@@ -1122,6 +1187,7 @@ impl ConsoleCastApp {
             if resp.clicked() {
                 match icon {
                     Icon::Stream if self.cfg.pairing().is_some() => self.screen = Screen::Main,
+                    Icon::Camera => self.screen = Screen::Studio,
                     Icon::Globe => self.screen = Screen::Destinations,
                     Icon::Gamepad => self.screen = if self.cfg.consoles.is_empty() { Screen::Pairing } else { Screen::Consoles },
                     Icon::Log => self.show_log = !self.show_log,
@@ -1291,6 +1357,7 @@ impl ConsoleCastApp {
             egui::Image::new((t.id(), pic.size()))
                 .corner_radius(if full { radius as u8 } else { 0 })
                 .paint_at(ui, pic);
+            self.paint_camera(ui, pic);
         } else {
             let waking = self.waking.as_ref().map(|w| (self.cfg.consoles.get(w.console).map(|c| c.label().to_string()).unwrap_or_default(), w.since.elapsed().as_secs()));
             let (wake_title, wake_sub) = match &waking {
@@ -1334,13 +1401,27 @@ impl ConsoleCastApp {
             painter.rect_filled(bar, 14.0, scrim);
             let msg = if self.live { "This is what your viewers see." } else { "Not live yet. Only you can see this preview." };
             painter.text(bar.left_center() + Vec2::new(14.0, 0.0), Align2::LEFT_CENTER, msg, FontId::proportional(13.0), LABEL);
-            for (i, v) in self.meter.iter().enumerate() {
+            let recent: Vec<f32> = self.meter.iter().rev().take(8).rev().copied().collect();
+            for (i, v) in recent.iter().enumerate() {
                 let h = (v.clamp(0.0, 1.0) * 16.0).max(2.0);
-                let x = bar.right() - 14.0 - (self.meter.len() - i) as f32 * 6.0;
+                let x = bar.right() - 14.0 - (recent.len() - i) as f32 * 6.0;
                 let r = Rect::from_min_max(Pos2::new(x, bar.center().y + 8.0 - h), Pos2::new(x + 3.0, bar.center().y + 8.0));
                 painter.rect_filled(r, 1.5, ACCENT);
             }
         }
+    }
+
+    /// The framed webcam over a 16:9 picture, where viewers will see it.
+    fn paint_camera(&self, ui: &egui::Ui, pic: Rect) {
+        let (Some(t), true) = (&self.cam_texture, self.cfg.camera.enabled) else { return };
+        let (cw, ch) = crate::frames::canvas_size(self.cfg.camera.size);
+        let k = pic.width() / 1920.0;
+        let size = Vec2::new(cw as f32 * k, ch as f32 * k);
+        let m = pic.width() * 0.012;
+        let corner = self.cfg.camera.corner;
+        let x = if corner.left() { pic.left() + m } else { pic.right() - m - size.x };
+        let y = if corner.top() { pic.top() + m } else { pic.bottom() - m - size.y };
+        egui::Image::new((t.id(), size)).paint_at(ui, Rect::from_min_size(Pos2::new(x, y), size));
     }
 
     fn stat_cards(&self, ui: &mut egui::Ui, w: f32) {
@@ -3051,6 +3132,11 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
             p.add(egui::Shape::line(pts.clone(), s));
             p.add(egui::Shape::line(pts.iter().map(|q| Pos2::new(2.0 * c.x - q.x, q.y)).collect(), s));
         }
+        Icon::Camera => {
+            let body = Rect::from_center_size(c + Vec2::new(-2.5, 0.0), Vec2::new(13.0, 11.0));
+            p.rect_stroke(body, 2.5, s, StrokeKind::Middle);
+            p.add(egui::Shape::closed_line(vec![c + Vec2::new(4.0, -1.5), c + Vec2::new(9.0, -4.5), c + Vec2::new(9.0, 4.5), c + Vec2::new(4.0, 1.5)], s));
+        }
         Icon::Log => {
             for (dy, w) in [(-5.0, 16.0), (0.0, 10.0), (5.0, 13.0)] {
                 p.line_segment([c + Vec2::new(-8.0, dy), c + Vec2::new(-8.0 + w, dy)], s);
@@ -3197,6 +3283,623 @@ fn hms(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+// ------------------------------------------------------------ camera & mic
+
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// A small drawing of a frame style for its picker tile.
+fn paint_frame_tile(p: &egui::Painter, b: Rect, style: FrameStyle, accent: Color32) {
+    let cam = Color32::from_rgb(0x2B, 0x2B, 0x33);
+    match style {
+        FrameStyle::None => {
+            p.rect_filled(b, 4.0, cam);
+        }
+        FrameStyle::Neon => {
+            p.rect_stroke(b.expand(2.0), 7.0, Stroke::new(4.0, accent.gamma_multiply(0.25)), StrokeKind::Outside);
+            p.rect_filled(b, 5.0, cam);
+            p.rect_stroke(b, 5.0, Stroke::new(2.0, accent), StrokeKind::Inside);
+        }
+        FrameStyle::Hud => {
+            p.rect_filled(b, 1.0, cam);
+            p.rect_stroke(b, 1.0, Stroke::new(1.0, accent.gamma_multiply(0.45)), StrokeKind::Inside);
+            let o = b.expand(3.0);
+            let l = 7.0;
+            let s = Stroke::new(2.0, accent);
+            for (c, dx, dy) in [(o.left_top(), 1.0, 1.0), (o.right_top(), -1.0, 1.0), (o.left_bottom(), 1.0, -1.0), (o.right_bottom(), -1.0, -1.0)] {
+                p.line_segment([c, c + Vec2::new(dx * l, 0.0)], s);
+                p.line_segment([c, c + Vec2::new(0.0, dy * l)], s);
+            }
+        }
+        FrameStyle::Circle => {
+            let r = b.height() / 2.0;
+            p.circle_filled(b.center(), r + 3.0, accent.gamma_multiply(0.2));
+            p.circle_filled(b.center(), r, cam);
+            p.circle_stroke(b.center(), r - 1.0, Stroke::new(2.0, accent));
+        }
+        FrameStyle::Glitch => {
+            p.rect_filled(b.translate(Vec2::new(-3.0, 0.0)), 2.0, Color32::from_rgb(0x22, 0xD3, 0xEE));
+            p.rect_filled(b.translate(Vec2::new(3.0, 0.0)), 2.0, Color32::from_rgb(0xF4, 0x3F, 0x5E));
+            p.rect_filled(b, 2.0, cam);
+            p.rect_stroke(b, 2.0, Stroke::new(1.5, TEXT), StrokeKind::Inside);
+        }
+        FrameStyle::Arcade => {
+            p.rect_filled(b, 0.0, cam);
+            p.rect_stroke(b, 0.0, Stroke::new(2.0, accent), StrokeKind::Outside);
+            p.rect_stroke(b.expand(4.0), 0.0, Stroke::new(1.0, accent), StrokeKind::Outside);
+        }
+        FrameStyle::Esports => {
+            let top = CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 };
+            p.rect_filled(b, top, cam);
+            p.rect_stroke(b, top, Stroke::new(1.5, accent), StrokeKind::Inside);
+            let bar = Rect::from_min_size(b.left_bottom(), Vec2::new(b.width(), 6.0));
+            p.rect_filled(bar, CornerRadius { nw: 0, ne: 0, sw: 3, se: 3 }, accent);
+        }
+        FrameStyle::Custom => {
+            p.rect_filled(b, 4.0, cam);
+            let v = Color32::from_rgb(0xA7, 0x8B, 0xFA);
+            let pts = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom(), b.left_top()];
+            for w in pts.windows(2) {
+                p.extend(egui::Shape::dashed_line(&[w[0], w[1]], Stroke::new(1.5, v), 4.0, 3.0));
+            }
+            p.text(b.center(), Align2::CENTER_CENTER, "PNG", heading(10.0), v);
+        }
+    }
+}
+
+/// Level bars from the loudest recent reading.
+fn level_bars(ui: &mut egui::Ui, levels: &VecDeque<f32>, on: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::hover());
+    let n = 24usize;
+    let gap = 3.0;
+    let w = (rect.width() - gap * (n - 1) as f32) / n as f32;
+    let level = levels.iter().rev().take(3).fold(0.0f32, |a, v| a.max(*v));
+    let lit = if on { (level.clamp(0.0, 1.0) * n as f32).round() as usize } else { 0 };
+    for i in 0..n {
+        let r = Rect::from_min_size(Pos2::new(rect.left() + i as f32 * (w + gap), rect.top()), Vec2::new(w, rect.height()));
+        let c = if i < lit {
+            if i >= 20 { WARN } else { OK_GREEN }
+        } else {
+            RAISED
+        };
+        ui.painter().rect_filled(r, 2.0, c);
+    }
+}
+
+/// A labelled switch on one row; true when flipped.
+fn switch_row(ui: &mut egui::Ui, text: &str, on: &mut bool, enabled: bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
+        ui.label(RichText::new(text).size(13.0).color(if enabled { LABEL } else { DIM }));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            changed = switch(ui, on, enabled).changed();
+        });
+    });
+    changed
+}
+
+fn device_picker(ui: &mut egui::Ui, id: &str, current: &mut String, list: Option<&[capture::Device]>, none_text: &str) -> bool {
+    let mut changed = false;
+    let shown = match list.and_then(|l| l.iter().find(|d| d.id == *current)) {
+        Some(d) => d.name.clone(),
+        None if current.is_empty() => none_text.to_string(),
+        None => format!("{current} (not found)"),
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(RichText::new(shown).size(14.0))
+        .width(ui.available_width() - 8.0)
+        .height(300.0)
+        .show_ui(ui, |ui| match list {
+            None => {
+                ui.label(RichText::new("Looking for devices…").color(MUTED));
+            }
+            Some([]) => {
+                ui.label(RichText::new("None found. Plug one in and press Refresh.").color(MUTED));
+            }
+            Some(l) => {
+                for d in l {
+                    if ui.selectable_label(*current == d.id, &d.name).clicked() && *current != d.id {
+                        *current = d.id.clone();
+                        changed = true;
+                    }
+                }
+            }
+        });
+    changed
+}
+
+impl ConsoleCastApp {
+    /// Copies a PNG into the frames folder and uses it.
+    fn add_custom_frame(&mut self, path: &std::path::Path) {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "webp") {
+            self.error = Some("Frames must be PNG pictures with a see-through middle.".into());
+            return;
+        }
+        let dir = config::CameraSettings::frames_dir();
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
+        let stem: String = stem.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).take(40).collect();
+        let mut dest = dir.join(format!("{stem}.{ext}"));
+        let mut n = 2;
+        while dest.exists() {
+            dest = dir.join(format!("{stem}-{n}.{ext}"));
+            n += 1;
+        }
+        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(path, &dest)) {
+            Ok(_) => {
+                let d = dest.to_string_lossy().into_owned();
+                self.cfg.camera.custom_frames.push(d.clone());
+                self.cfg.camera.custom_frame = d;
+                self.cfg.camera.frame = FrameStyle::Custom;
+                self.save();
+            }
+            Err(e) => self.error = Some(format!("Couldn't add that frame: {e}")),
+        }
+    }
+
+    fn studio_screen(&mut self, ui: &mut egui::Ui) {
+        let cam = self.cfg.camera.enabled;
+        let muted = self.hub.mic.muted.load(Ordering::Relaxed);
+        let mic_text = match (self.cfg.mic.enabled, muted) {
+            (false, _) => "Mic off",
+            (true, true) => "Mic muted",
+            (true, false) => "Mic on",
+        };
+        let status = format!("{} · {mic_text}", if cam { "Camera on" } else { "Camera off" });
+        let dot = if muted && self.cfg.mic.enabled {
+            WARN
+        } else if cam || self.cfg.mic.enabled {
+            OK_GREEN
+        } else {
+            DIM
+        };
+        self.header(ui, "Camera & mic", "Put yourself on the stream, framed your way", |ui| status_pill(ui, &status, dot, PANEL));
+        ui.add_space(20.0);
+
+        // PNG frames dropped on the window.
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for p in dropped {
+            self.add_custom_frame(&p);
+        }
+
+        if let Some(err) = self.error.clone() {
+            if banner(ui, &err, true) {
+                self.error = None;
+            }
+            ui.add_space(12.0);
+        }
+        if self.live {
+            let text = if self.live_cam || !cam {
+                "You're live. Frame, colour and gamertag change right away; corner and size apply next time you go live."
+            } else {
+                "You're live. The camera joins the stream next time you go live."
+            };
+            banner(ui, text, false);
+            ui.add_space(12.0);
+        }
+
+        let avail = ui.available_rect_before_wrap();
+        let left = Rect::from_min_max(avail.min, Pos2::new(avail.right() - ASIDE_W - 20.0, avail.bottom()));
+        let right = Rect::from_min_max(Pos2::new(avail.right() - ASIDE_W, avail.top()), avail.max);
+
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        let max_h = (left.height() - 16.0 - 150.0).max(180.0);
+        let h = (left.width() * 9.0 / 16.0).min(max_h);
+        self.studio_preview(&mut lui, left.width(), h);
+        lui.add_space(16.0);
+        self.audio_cards(&mut lui, left.width());
+
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        egui::Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(20)
+            .inner_margin(egui::Margin { left: 22, right: 10, top: 22, bottom: 22 })
+            .show(&mut rui, |ui| {
+                ui.set_width(ASIDE_W - 34.0);
+                ui.set_height(right.height() - 46.0);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_width(ASIDE_W - 46.0);
+                    self.camera_panel(ui);
+                    ui.add_space(18.0);
+                    ui.separator();
+                    ui.add_space(14.0);
+                    self.mic_panel(ui);
+                });
+            });
+    }
+
+    fn studio_preview(&mut self, ui: &mut egui::Ui, w: f32, h: f32) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        let painter = ui.painter_at(rect);
+        let radius = 20.0;
+        let pic = Rect::from_center_size(rect.center(), Vec2::new(rect.width().min(rect.height() * 16.0 / 9.0), rect.height().min(rect.width() * 9.0 / 16.0)));
+        painter.rect_filled(rect, radius, Color32::from_rgb(0x11, 0x13, 0x18));
+        match (&self.texture, self.session.is_some()) {
+            (Some(t), true) => {
+                egui::Image::new((t.id(), pic.size())).paint_at(ui, pic);
+            }
+            _ => {
+                // A stand-in game scene, so the frame can be judged against something.
+                let k = |x: f32, y: f32| Pos2::new(pic.left() + pic.width() * x, pic.top() + pic.height() * y);
+                painter.rect_filled(pic, radius, Color32::from_rgb(0x13, 0x13, 0x1A));
+                let hills: [(Color32, &[(f32, f32)]); 2] = [
+                    (Color32::from_rgb(0x1B, 0x1B, 0x24), &[(0.0, 0.69), (0.16, 0.48), (0.29, 0.62), (0.45, 0.4), (0.61, 0.6), (0.76, 0.44), (1.0, 0.67)]),
+                    (Color32::from_rgb(0x22, 0x22, 0x2D), &[(0.0, 0.8), (0.21, 0.67), (0.4, 0.78), (0.6, 0.68), (0.8, 0.77), (1.0, 0.71)]),
+                ];
+                for (c, pts) in hills {
+                    // Vertical slices keep every polygon convex.
+                    for w2 in pts.windows(2) {
+                        let (a, b) = (w2[0], w2[1]);
+                        painter.add(egui::Shape::convex_polygon(vec![k(a.0, a.1), k(b.0, b.1), k(b.0, 0.999), k(a.0, 0.999)], c, Stroke::NONE));
+                    }
+                }
+                painter.circle_filled(k(0.78, 0.21), pic.height() * 0.08, Color32::from_rgb(0x2A, 0x2A, 0x36));
+                let msg = if self.session.is_some() { "Waiting for the console's picture…" } else { "Connect your console to see your game here" };
+                painter.text(k(0.5, 0.3), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), MUTED);
+            }
+        }
+        self.paint_camera(ui, pic);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, FIELD_BORDER), StrokeKind::Inside);
+        let scrim = Color32::from_rgba_unmultiplied(10, 10, 11, 190);
+        chip(&painter, rect.left_top() + Vec2::new(16.0, 16.0), "PREVIEW · WHAT VIEWERS SEE", scrim, LABEL, false);
+        if self.cfg.camera.enabled {
+            let note = if self.studio.building() {
+                Some("Drawing the frame…")
+            } else if self.cfg.camera.device.is_empty() {
+                Some("Pick a camera on the right")
+            } else if !self.studio.camera_live() && self.studio.cam_error.is_none() {
+                Some("Starting the camera…")
+            } else {
+                None
+            };
+            if let Some(n) = note {
+                chip(&painter, rect.right_top() + Vec2::new(-16.0, 16.0), n, scrim, TEXT, true);
+            }
+        }
+    }
+
+    fn audio_cards(&mut self, ui: &mut egui::Ui, w: f32) {
+        let cw = (w - 12.0) / 2.0;
+        let mut changed = false;
+        let game_on = self.session.is_some();
+        let muted = self.hub.mic.muted.load(Ordering::Relaxed);
+        let mic_on = self.cfg.mic.enabled && self.studio.mic_live() && !muted;
+        let mic_value = if !self.cfg.mic.enabled {
+            "Off".to_string()
+        } else if muted {
+            "Muted".to_string()
+        } else {
+            format!("{:.0}%", self.cfg.mic.volume * 100.0)
+        };
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            for which in 0..2 {
+                egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(16).inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
+                    ui.set_width(cw - 34.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        let (title, value, levels, on) = if which == 0 {
+                            ("Console game audio", format!("{:.0}%", self.cfg.mic.game_volume * 100.0), &self.meter, game_on)
+                        } else {
+                            ("Microphone", mic_value.clone(), &self.mic_meter, mic_on)
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).size(13.0).strong().color(LABEL));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(value).size(12.0).color(MUTED));
+                            });
+                    });
+                    level_bars(ui, levels, on);
+                    ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+                    let r = if which == 0 {
+                        ui.add(egui::Slider::new(&mut self.cfg.mic.game_volume, 0.0..=1.0).show_value(false))
+                    } else {
+                        ui.add_enabled(self.cfg.mic.enabled, egui::Slider::new(&mut self.cfg.mic.volume, 0.0..=2.0).show_value(false))
+                    };
+                    changed |= r.changed();
+                    });
+                });
+            }
+        });
+        ui.add_space(8.0);
+        let note = if self.cfg.mic.enabled {
+            "Your voice and the game are mixed into one track before it goes to every platform."
+        } else {
+            "Turn on the microphone to talk to your viewers."
+        };
+        ui.label(RichText::new(note).size(12.0).color(DIM));
+        if changed {
+            self.settings_dirty = true;
+        }
+    }
+
+    fn camera_panel(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+        let live_locked = self.live;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Camera").font(heading(20.0)).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                dirty |= switch(ui, &mut self.cfg.camera.enabled, true).changed();
+            });
+        });
+        if !self.cfg.camera.enabled {
+            ui.label(RichText::new("Show your webcam over the game, in a frame of your choice.").size(12.0).color(DIM));
+            ui.add_space(6.0);
+        }
+
+        ui.horizontal(|ui| {
+            field_label(ui, "Device");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                let label = if self.studio.listing() { "Looking…" } else { "Refresh" };
+                if link_button(ui, label).clicked() {
+                    self.studio.refresh_devices(self.ffmpeg.as_deref());
+                }
+            });
+        });
+        let cams = self.studio.devices.as_ref().map(|d| d.cameras.clone());
+        if device_picker(ui, "cam-device", &mut self.cfg.camera.device, cams.as_deref(), "Choose a camera") {
+            self.studio.retry();
+            dirty = true;
+        }
+        if let Some(err) = self.studio.cam_error.clone().filter(|_| self.cfg.camera.enabled) {
+            ui.label(RichText::new(err).size(12.0).color(RED_SOFT));
+            if link_button(ui, "Try again").clicked() {
+                self.studio.retry();
+            }
+        }
+        ui.add_space(10.0);
+
+        field_label(ui, "Frame");
+        let accent = rgb(self.cfg.camera.accent);
+        let cols = 4usize;
+        let gap = 6.0;
+        let tw = (ui.available_width() - 8.0 - gap * (cols - 1) as f32) / cols as f32;
+        for row in FrameStyle::ALL.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for style in row {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(tw, 70.0), Sense::click());
+                    let on = self.cfg.camera.frame == *style;
+                    let p = ui.painter();
+                    p.rect_filled(r, 12.0, BG);
+                    let stroke = if on {
+                        Stroke::new(2.0, ACCENT)
+                    } else if resp.hovered() {
+                        Stroke::new(1.0, Color32::from_rgb(0x3F, 0x3F, 0x46))
+                    } else {
+                        Stroke::new(1.0, FIELD_BORDER)
+                    };
+                    p.rect_stroke(r, 12.0, stroke, StrokeKind::Inside);
+                    let bw = if *style == FrameStyle::Circle { 26.0 } else { 40.0 };
+                    let b = Rect::from_center_size(r.center() - Vec2::new(0.0, 10.0), Vec2::new(bw, 26.0));
+                    paint_frame_tile(p, b, *style, accent);
+                    p.text(Pos2::new(r.center().x, r.bottom() - 13.0), Align2::CENTER_CENTER, style.label(), FontId::proportional(11.0), LABEL);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+                        self.cfg.camera.frame = *style;
+                        dirty = true;
+                    }
+                }
+            });
+        }
+        if let Some(n) = self.studio.art_note().filter(|_| self.cfg.camera.enabled) {
+            ui.label(RichText::new(n).size(12.0).color(WARN));
+        }
+        let style = self.cfg.camera.frame;
+
+        if style == FrameStyle::Custom {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                field_label(ui, "My frames");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    if link_button(ui, "+ Add PNG…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("PNG picture", &["png", "webp"]).set_title("Choose a frame").pick_file() {
+                            self.add_custom_frame(&p);
+                        }
+                    }
+                });
+            });
+            let mut remove = None;
+            let mut pick = None;
+            for (i, f) in self.cfg.camera.custom_frames.iter().enumerate() {
+                let name = std::path::Path::new(f).file_name().and_then(|n| n.to_str()).unwrap_or(f);
+                let on = *f == self.cfg.camera.custom_frame;
+                egui::Frame::new()
+                    .fill(if on { RAISED } else { BG })
+                    .stroke(Stroke::new(1.0, if on { ACCENT } else { FIELD_BORDER }))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width() - 8.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Label::new(RichText::new(name).size(13.0).color(TEXT)).truncate().sense(Sense::click())).clicked() {
+                                pick = Some(i);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new(RichText::new("✕").color(MUTED)).frame(false)).on_hover_text("Remove this frame").clicked() {
+                                    remove = Some(i);
+                                }
+                                if on {
+                                    ui.label(RichText::new("IN USE").size(10.0).strong().color(ACCENT));
+                                }
+                            });
+                        });
+                    });
+            }
+            if self.cfg.camera.custom_frames.is_empty() {
+                ui.label(
+                    RichText::new("Add a PNG with a see-through middle, or drop one on this window. ConsoleCast fits your camera into the see-through part.")
+                        .size(12.0)
+                        .color(DIM),
+                );
+            }
+            if let Some(i) = pick {
+                self.cfg.camera.custom_frame = self.cfg.camera.custom_frames[i].clone();
+                dirty = true;
+            }
+            if let Some(i) = remove {
+                let f = self.cfg.camera.custom_frames.remove(i);
+                if std::path::Path::new(&f).starts_with(config::CameraSettings::frames_dir()) {
+                    let _ = std::fs::remove_file(&f);
+                }
+                if self.cfg.camera.custom_frame == f {
+                    self.cfg.camera.custom_frame = self.cfg.camera.custom_frames.first().cloned().unwrap_or_default();
+                }
+                dirty = true;
+            }
+        }
+
+        if !matches!(style, FrameStyle::None | FrameStyle::Custom) {
+            ui.add_space(8.0);
+            field_label(ui, "Colour");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for c in ACCENTS {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+                    let on = self.cfg.camera.accent == c;
+                    ui.painter().circle_filled(r.center(), 13.0, rgb(c));
+                    if on {
+                        ui.painter().circle_stroke(r.center(), 15.5, Stroke::new(2.0, TEXT));
+                    }
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+                        self.cfg.camera.accent = c;
+                        dirty = true;
+                    }
+                }
+            });
+        }
+
+        if style.has_tag() {
+            ui.add_space(6.0);
+            dirty |= switch_row(ui, "Show gamertag", &mut self.cfg.camera.show_tag, true);
+            if self.cfg.camera.show_tag {
+                let w = ui.available_width() - 8.0;
+                dirty |= ui.add(field(&mut self.cfg.camera.gamertag, "Your gamertag").char_limit(24).desired_width(w)).changed();
+                dirty |= ui.add(field(&mut self.cfg.camera.second_line, "Second line (optional)").char_limit(32).desired_width(w)).changed();
+            }
+        }
+        if matches!(style, FrameStyle::Neon | FrameStyle::Circle) {
+            dirty |= switch_row(ui, "Glow brighter when I talk", &mut self.cfg.camera.glow_on_talk, true);
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                field_label(ui, "Corner");
+                let (grid, _) = ui.allocate_exact_size(Vec2::new(92.0, 64.0), Sense::hover());
+                for (i, c) in Corner::ALL.iter().enumerate() {
+                    let x = grid.left() + if c.left() { 0.0 } else { 48.0 };
+                    let y = grid.top() + if c.top() { 0.0 } else { 34.0 };
+                    let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(44.0, 30.0));
+                    let resp = ui.interact(r, egui::Id::unique(("cam-corner", i)), if live_locked { Sense::hover() } else { Sense::click() });
+                    let on = self.cfg.camera.corner == *c;
+                    let fill = if on { ACCENT.gamma_multiply(0.25) } else { BG };
+                    ui.painter().rect_filled(r, 7.0, fill);
+                    ui.painter().rect_stroke(r, 7.0, Stroke::new(1.0, if on { ACCENT } else { FIELD_BORDER }), StrokeKind::Inside);
+                    if resp.clicked() && !on {
+                        self.cfg.camera.corner = *c;
+                        dirty = true;
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                field_label(ui, "Size");
+                let (track, _) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 8.0, 40.0), Sense::hover());
+                ui.painter().rect_filled(track, 10.0, BG);
+                ui.painter().rect_stroke(track, 10.0, Stroke::new(1.0, FIELD_BORDER), StrokeKind::Inside);
+                let inner = track.shrink(3.0);
+                let bw = (inner.width() - 6.0) / 3.0;
+                for (i, s) in CamSize::ALL.iter().enumerate() {
+                    let r = Rect::from_min_size(Pos2::new(inner.left() + i as f32 * (bw + 3.0), inner.top()), Vec2::new(bw, inner.height()));
+                    let resp = ui.interact(r, egui::Id::unique(("cam-size", i)), if live_locked { Sense::hover() } else { Sense::click() });
+                    let on = self.cfg.camera.size == *s;
+                    if on {
+                        ui.painter().rect_filled(r, 8.0, if live_locked { LABEL } else { TEXT });
+                    }
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, s.label(), heading(13.0), if on { BG } else { MUTED });
+                    if resp.clicked() && !on {
+                        self.cfg.camera.size = *s;
+                        dirty = true;
+                    }
+                }
+            });
+        });
+        if live_locked {
+            ui.label(RichText::new("Corner and size are locked while you're live.").size(12.0).color(DIM));
+        }
+        if dirty {
+            self.settings_dirty = true;
+        }
+    }
+
+    fn mic_panel(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Microphone").font(heading(20.0)).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                dirty |= switch(ui, &mut self.cfg.mic.enabled, true).changed();
+            });
+        });
+        field_label(ui, "Device");
+        let mics = self.studio.devices.as_ref().map(|d| d.mics.clone());
+        if device_picker(ui, "mic-device", &mut self.cfg.mic.device, mics.as_deref(), "Choose a microphone") {
+            self.studio.retry();
+            dirty = true;
+        }
+        if let Some(err) = self.studio.mic_error.clone().filter(|_| self.cfg.mic.enabled) {
+            ui.label(RichText::new(err).size(12.0).color(RED_SOFT));
+            if link_button(ui, "Try again").clicked() {
+                self.studio.retry();
+            }
+        }
+        ui.add_space(6.0);
+        let muted = self.hub.mic.muted.load(Ordering::Relaxed);
+        ui.horizontal(|ui| {
+            let (text, fill, fg) = if muted { ("Unmute", WARN_BG, WARN) } else { ("Mute", RAISED, LABEL) };
+            let b = egui::Button::new(RichText::new(text).size(13.0).strong().color(fg))
+                .fill(fill)
+                .stroke(Stroke::new(1.0, FIELD_BORDER))
+                .corner_radius(255)
+                .min_size(Vec2::new(88.0, 34.0));
+            if ui.add_enabled(self.cfg.mic.enabled, b).clicked() {
+                self.hub.mic.muted.store(!muted, Ordering::Relaxed);
+            }
+            ui.add(egui::Label::new(RichText::new("or Ctrl + Alt + M, even from another app").size(12.0).color(DIM)).wrap());
+        });
+        ui.add_space(4.0);
+        dirty |= switch_row(ui, "Noise suppression", &mut self.cfg.mic.noise_suppression, true);
+        dirty |= switch_row(ui, "Lower game audio while I talk", &mut self.cfg.mic.duck, true);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            field_label(ui, "Voice delay");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("{} ms", self.cfg.mic.delay_ms)).size(12.0).color(MUTED));
+            });
+        });
+        ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+        dirty |= ui.add(egui::Slider::new(&mut self.cfg.mic.delay_ms, 0..=500).step_by(10.0).show_value(false)).changed();
+        ui.label(
+            RichText::new("Holds your voice back to line up with the console's picture, which arrives a little late over Remote Play.")
+                .size(12.0)
+                .color(DIM),
+        );
+        if dirty {
+            self.settings_dirty = true;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3313,7 +4016,7 @@ mod tests {
         // Wait for the audio format before starting ffmpeg, as the app does.
         std::thread::sleep(Duration::from_secs(3));
         let fmt = *hub.audio_fmt.lock().unwrap();
-        let pipe = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: q.upload_bitrate_kbps() }, q, encoder, fmt, preview.clone(), stats.clone(), log).unwrap();
+        let pipe = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: q.upload_bitrate_kbps(), cam: None }, q, encoder, fmt, preview.clone(), stats.clone(), log).unwrap();
         *hub.pipeline.lock().unwrap() = Some(pipe);
         println!("quality {} encoder {encoder:?} audio {fmt:?}", q.label());
 

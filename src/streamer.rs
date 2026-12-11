@@ -7,7 +7,7 @@
 //! Video goes in on ffmpeg's stdin, audio through a localhost TCP socket that
 //! ffmpeg connects to, the preview comes back on stdout and progress on stderr.
 
-use crate::config::Quality;
+use crate::config::{Corner, Quality};
 use crate::h264;
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
@@ -155,8 +155,46 @@ pub fn make_slate(ffmpeg: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
 pub enum Mode {
     Preview,
     /// `url` is a platform's ingest URL with the stream key (tests use a
-    /// file path); `kbps` is the video bitrate for that platform.
-    Live { url: String, kbps: u32 },
+    /// file path); `kbps` is the video bitrate for that platform; `cam`
+    /// puts the framed webcam over the game.
+    Live {
+        url: String,
+        kbps: u32,
+        cam: Option<CamOverlay>,
+    },
+}
+
+/// The latest framed-webcam picture (straight-alpha RGBA).
+#[derive(Default)]
+pub struct Sprite {
+    pub seq: u64,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+pub type SpriteSlot = Arc<Mutex<Sprite>>;
+
+/// The webcam layer of a live stream. `size` is the sprite's size in 1080p
+/// pixels; it is scaled with the stream and put in `corner`.
+#[derive(Clone)]
+pub struct CamOverlay {
+    pub size: (u32, u32),
+    pub corner: Corner,
+    pub sprite: SpriteSlot,
+}
+
+impl CamOverlay {
+    /// (width, height, x, y) of the webcam layer on a `w`×`h` stream.
+    pub fn placement(&self, w: u32, h: u32) -> (u32, u32, u32, u32) {
+        let k = w as f32 / 1920.0;
+        let ow = ((self.size.0 as f32 * k).round() as u32) & !1;
+        let oh = ((self.size.1 as f32 * k).round() as u32) & !1;
+        let m = (w as f32 * 0.012).round() as u32;
+        let x = if self.corner.left() { m } else { w - ow - m };
+        let y = if self.corner.top() { m } else { h - oh - m };
+        (ow, oh, x, y)
+    }
 }
 
 #[derive(Default)]
@@ -244,11 +282,55 @@ impl Pipeline {
             None
         };
 
-        if let Mode::Live { url, kbps } = mode {
+        // The framed webcam: raw RGBA pictures on another local socket.
+        let cam_listener = match mode {
+            Mode::Live { cam: Some(cam), .. } => {
+                let l = TcpListener::bind("127.0.0.1:0").context("opening the camera socket")?;
+                let port = l.local_addr()?.port();
+                args.extend([
+                    "-use_wallclock_as_timestamps".into(),
+                    "1".into(),
+                    "-thread_queue_size".into(),
+                    "64".into(),
+                    "-f".into(),
+                    "rawvideo".into(),
+                    "-pix_fmt".into(),
+                    "rgba".into(),
+                    "-video_size".into(),
+                    format!("{}x{}", cam.size.0, cam.size.1),
+                    "-framerate".into(),
+                    CAM_FPS.to_string(),
+                    "-i".into(),
+                    format!("tcp://127.0.0.1:{port}"),
+                ]);
+                Some((l, cam.clone()))
+            }
+            _ => None,
+        };
+
+        if let Mode::Live { url, kbps, cam } = mode {
             let (w, h) = quality.size();
             let fps = quality.fps();
-            args.extend(["-map", "0:v:0", "-map", "1:a:0"].map(String::from));
-            args.extend(["-vf".into(), format!("scale={w}:{h}:flags=bicubic,format=yuv420p")]);
+            match cam {
+                Some(cam) => {
+                    let (ow, oh, x, y) = cam.placement(w, h);
+                    args.extend([
+                        "-filter_complex".into(),
+                        format!(
+                            "[0:v]scale={w}:{h}:flags=bicubic[base];[2:v]scale={ow}:{oh}:flags=bicubic[cam];\
+                             [base][cam]overlay=x={x}:y={y}:eof_action=repeat,format=yuv420p[v]"
+                        ),
+                        "-map".into(), "[v]".into(), "-map".into(), "1:a:0".into(),
+                    ]);
+                }
+                None => {
+                    args.extend(["-map", "0:v:0", "-map", "1:a:0"].map(String::from));
+                    args.extend([
+                        "-vf".into(),
+                        format!("scale={w}:{h}:flags=bicubic,format=yuv420p"),
+                    ]);
+                }
+            }
             args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), fps.to_string()]);
             args.extend(encoder.args(*kbps, fps));
             args.extend(
@@ -307,6 +389,14 @@ impl Pipeline {
         } else {
             None
         };
+
+        // Framed webcam → TCP, 30 times a second whatever the webcam does,
+        // so the overlay never waits on it.
+        if let Some((listener, cam)) = cam_listener {
+            let stop2 = stop.clone();
+            let log2 = log.clone();
+            threads.push(std::thread::spawn(move || cam_thread(listener, cam, stop2, log2)));
+        }
 
         // Preview ← stdout.
         let mut stdout = child.stdout.take().unwrap();
@@ -495,7 +585,7 @@ mod tests {
         let out = dir.join("dropout.flv");
         let _ = std::fs::remove_file(&out);
         let stats = Arc::new(Mutex::new(Stats::default()));
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000 }, Quality::P1080_60, detect_encoder(&ffmpeg),
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000, cam: None }, Quality::P1080_60, detect_encoder(&ffmpeg),
             (2, 48_000), Arc::new(Mutex::new(Preview::default())), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
         p.set_slate(Arc::new(card));
         let silence = vec![0i16; 480 * 2];
@@ -559,7 +649,7 @@ mod tests {
         });
         let stats = Arc::new(Mutex::new(Stats::default()));
         let url = format!("rtmp://127.0.0.1:{port}/rtmp/test-key");
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url, kbps: 8_000 }, Quality::P1080_60, Encoder::X264, (2, 48_000),
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url, kbps: 8_000, cam: None }, Quality::P1080_60, Encoder::X264, (2, 48_000),
             Arc::new(Mutex::new(Preview::default())), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
         let start = Instant::now();
         let silence = vec![0i16; 480 * 2];
@@ -623,7 +713,7 @@ mod tests {
 
         let live_stats = Arc::new(Mutex::new(Stats::default()));
         let encoder = detect_encoder(&ffmpeg);
-        let live = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000 }, Quality::P1080_60, encoder, (2, 48_000), preview.clone(), live_stats.clone(), log).unwrap();
+        let live = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000, cam: None }, Quality::P1080_60, encoder, (2, 48_000), preview.clone(), live_stats.clone(), log).unwrap();
         std::thread::spawn(move || drop(prev));
 
         for (n, au) in frames {
@@ -674,7 +764,7 @@ mod tests {
         let preview = Arc::new(Mutex::new(Preview::default()));
         let start_out = |port: u16, kbps: u32, stats: &Arc<Mutex<Stats>>| {
             let name = format!("platform {port}");
-            Pipeline::start(&ffmpeg, &Mode::Live { url: format!("rtmp://127.0.0.1:{port}/app/key"), kbps }, Quality::P1080_60, encoder, (2, 48_000),
+            Pipeline::start(&ffmpeg, &Mode::Live { url: format!("rtmp://127.0.0.1:{port}/app/key"), kbps, cam: None }, Quality::P1080_60, encoder, (2, 48_000),
                 preview.clone(), stats.clone(), Arc::new(move |l| eprintln!("[{name}] {l}"))).unwrap()
         };
         let (a_stats, b_stats) = (Arc::new(Mutex::new(Stats::default())), Arc::new(Mutex::new(Stats::default())));
@@ -713,6 +803,142 @@ mod tests {
         assert!(dur.parse::<f64>().unwrap_or(0.0) > 9.0, "platform A got only {dur} s");
     }
 
+    /// The framed webcam is laid over the game in its corner, scaled with
+    /// the stream (720p here), and the stream keeps its specs.
+    #[test]
+    #[ignore]
+    fn live_pipeline_puts_the_camera_in_its_corner() {
+        let ffmpeg = find_ffmpeg("").expect("ffmpeg on PATH");
+        let dir = std::env::temp_dir().join("consolecast-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let aus = ps5_like_stream_sized(&ffmpeg, &dir, 4, "1280x720");
+        let out = dir.join("camera.flv");
+        let _ = std::fs::remove_file(&out);
+        // A solid red 300×200 sprite with a see-through left half.
+        let (sw, sh) = (300u32, 200u32);
+        let mut rgba = Vec::new();
+        for _y in 0..sh {
+            for x in 0..sw {
+                rgba.extend_from_slice(if x < sw / 2 {
+                    &[0, 0, 0, 0]
+                } else {
+                    &[255, 0, 0, 255]
+                });
+            }
+        }
+        let sprite: SpriteSlot = Arc::new(Mutex::new(Sprite {
+            seq: 1,
+            w: sw,
+            h: sh,
+            rgba: Arc::new(rgba),
+        }));
+        let cam = CamOverlay {
+            size: (sw, sh),
+            corner: Corner::BottomRight,
+            sprite,
+        };
+        let (ow, oh, x, y) = cam.placement(1280, 720);
+        assert_eq!((ow, oh), (200, 132));
+        assert_eq!((x + ow, y + oh), (1280 - 15, 720 - 15), "{x},{y}");
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let p = Pipeline::start(
+            &ffmpeg,
+            &Mode::Live {
+                url: out.to_string_lossy().into_owned(),
+                kbps: 4_500,
+                cam: Some(cam),
+            },
+            Quality::P720_60,
+            detect_encoder(&ffmpeg),
+            (2, 48_000),
+            Arc::new(Mutex::new(Preview::default())),
+            stats.clone(),
+            Arc::new(|l| eprintln!("{l}")),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let silence = vec![0i16; 480 * 2];
+        let mut audio = 0u32;
+        for (n, au) in aus.iter().enumerate() {
+            let due = start + Duration::from_micros(n as u64 * 16_667);
+            while Instant::now() < due {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            while audio * 10 < start.elapsed().as_millis() as u32 {
+                p.send_audio(&silence);
+                audio += 1;
+            }
+            assert!(p.send_video(au, None), "fell behind at frame {n}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let exited = stats.lock().unwrap().exited.clone();
+        drop(p);
+        assert!(exited.is_none(), "ffmpeg exited: {exited:?}");
+        let v = probe(
+            &ffmpeg,
+            &out,
+            &[
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,r_frame_rate",
+                "-of",
+                "csv=p=0",
+            ],
+        );
+        assert_eq!(v, "h264,1280,720,60/1");
+        let frames: u32 = probe(
+            &ffmpeg,
+            &out,
+            &[
+                "-count_frames",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=nb_read_frames",
+                "-of",
+                "csv=p=0",
+            ],
+        )
+        .parse()
+        .unwrap_or(0);
+        assert!(
+            frames >= 230,
+            "only {frames} of 240 frames reached the file"
+        );
+        // One picture from the middle: the red half of the sprite is there.
+        let rgb = command(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-ss", "2", "-i"])
+            .arg(&out)
+            .args([
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(rgb.len(), 1280 * 720 * 3);
+        let at = |px: u32, py: u32| {
+            let i = ((py * 1280 + px) * 3) as usize;
+            (rgb[i], rgb[i + 1], rgb[i + 2])
+        };
+        let red = at(x + ow * 3 / 4, y + oh / 2);
+        assert!(
+            red.0 > 200 && red.1 < 60 && red.2 < 60,
+            "camera layer missing: {red:?}"
+        );
+        let game = at(x + ow / 4, y + oh / 2);
+        assert!(
+            !(game.0 > 200 && game.1 < 60 && game.2 < 60),
+            "see-through part covered the game: {game:?}"
+        );
+    }
+
     /// Feeds 6 s of synthetic 1080p60 "PS5" video + silence through the real
     /// Live pipeline into an FLV file and checks it matches Facebook's specs.
     /// Needs ffmpeg/ffprobe on PATH: `cargo test -- --ignored`.
@@ -744,7 +970,7 @@ mod tests {
         let encoder = detect_encoder(&ffmpeg);
         let p = Pipeline::start(
             &ffmpeg,
-            &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000 },
+            &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000, cam: None },
             Quality::P1080_60,
             encoder,
             (2, 48_000),
@@ -786,6 +1012,52 @@ mod tests {
             assert!((w[1] - w[0] - 2.0).abs() < 0.1, "keyframe gap {:.2}s", w[1] - w[0]);
         }
         assert_eq!(preview_frames, 0, "live pipelines leave the preview to the preview pipeline");
+    }
+}
+
+const CAM_FPS: u32 = 30;
+
+fn cam_thread(listener: TcpListener, cam: CamOverlay, stop: Arc<AtomicBool>, log: LogFn) {
+    let _ = listener.set_nonblocking(true);
+    let mut sock = loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => {
+                log(format!("camera socket: {e}"));
+                return;
+            }
+        }
+    };
+    let _ = sock.set_nonblocking(false);
+    let (w, h) = cam.size;
+    let blank = Arc::new(vec![0u8; (w * h * 4) as usize]);
+    let step = Duration::from_secs_f64(1.0 / CAM_FPS as f64);
+    let mut next = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let pic = {
+            let s = cam.sprite.lock().unwrap();
+            if s.w == w && s.h == h && s.rgba.len() == blank.len() {
+                s.rgba.clone()
+            } else {
+                blank.clone()
+            }
+        };
+        if sock.write_all(&pic).is_err() {
+            break;
+        }
+        next += step;
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else if now - next > Duration::from_millis(250) {
+            next = now; // fell behind (upload stalled): don't burst to catch up
+        }
     }
 }
 
