@@ -4,13 +4,14 @@ Stream your PS5 to **Facebook Live in 1080p**, without a capture card.
 
 ConsoleCast connects to your PS5 with Remote Play, the same way the official
 PS Remote Play app does. It re-encodes the picture to Facebook's recommended
-settings on your GPU and sends it to Facebook Live. You keep playing on your TV
+settings on your GPU and sends it to Facebook Live. It runs on **Windows** and
+**macOS**. You keep playing on your TV
 with your controller as usual.
 
 ![ConsoleCast's Stream screen](docs-screenshot-main.png)
 
 ```
-PS5 ──Remote Play (H.264 1080p60 + Opus)──▶ ConsoleCast ──ffmpeg (NVENC, AAC)──▶ rtmps://live-api-s.facebook.com
+PS5 ──Remote Play (H.264 1080p60 + Opus)──▶ ConsoleCast ──ffmpeg (NVENC / VideoToolbox, AAC)──▶ rtmps://live-api-s.facebook.com
 ```
 
 > **Unofficial.** ConsoleCast is not affiliated with, made by or endorsed by
@@ -22,11 +23,18 @@ PS5 ──Remote Play (H.264 1080p60 + Opus)──▶ ConsoleCast ──ffmpeg (
 
 Ready-made downloads will be published under
 [Releases](https://github.com/devsyd11/consolecast/releases). Until then, build
-it yourself (see [Building](#building-windows)).
+it yourself (see [Building on Windows](#building-windows) or
+[Building on macOS](#building-macos)).
 
-You also need **ffmpeg** (any recent Windows build with `h264_nvenc`, such as
-the "essentials" build from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/)).
-Put `ffmpeg.exe` next to `consolecast.exe` or on your PATH.
+You also need **ffmpeg**:
+
+- **Windows:** any recent build with `h264_nvenc` (or AMD AMF / Intel QSV),
+  such as the "essentials" build from
+  [gyan.dev](https://www.gyan.dev/ffmpeg/builds/). Put `ffmpeg.exe` next to
+  `consolecast.exe` or on your PATH.
+- **macOS:** `brew install ffmpeg`. ConsoleCast finds it in Homebrew's folder
+  even when opened from Finder, and encodes with Apple's VideoToolbox hardware
+  encoder.
 
 ## Using it
 
@@ -46,12 +54,20 @@ Put `ffmpeg.exe` next to `consolecast.exe` or on your PATH.
    - In Facebook's Live Producer, press **Go live** there too to make the
      video public.
 
-Settings are saved in `%APPDATA%\ConsoleCast\config.json` and the log of the
-last run in `%APPDATA%\ConsoleCast\consolecast.log` (stream keys are hidden).
+Settings are saved in `config.json` and the log of the last run in
+`consolecast.log` (stream keys are hidden), in:
+
+- Windows: `%APPDATA%\ConsoleCast\`
+- macOS: `~/Library/Application Support/ConsoleCast/`
+
+On macOS, the first time you pair or connect, macOS asks whether ConsoleCast
+may find devices on your local network. Click **Allow**: without it the app
+can't reach the PS5. If you clicked Don't Allow, turn it back on in **System
+Settings → Privacy & Security → Local Network**.
 
 ### Tips
 
-- Use wired Ethernet for both the PS5 and the PC, and have at least 10 Mbps of
+- Use wired Ethernet for both the PS5 and the computer, and have at least 10 Mbps of
   upload for 1080p60 (the stream uses 8 Mbps).
 - The PSN account you pair with must be a user on that PS5. It can be a second
   account, not the one you play on.
@@ -98,6 +114,34 @@ cargo build --release
 The build makes `target\release\consolecast.exe`. Put `ffmpeg.exe` next to it
 when you share the app.
 
+## Building (macOS)
+
+You need:
+
+- macOS 12 or later (Apple silicon or Intel)
+- The Xcode Command Line Tools (`xcode-select --install`)
+- [Homebrew](https://brew.sh)
+- Rust (stable, from [rustup.rs](https://rustup.rs))
+
+Run this once. It installs the Homebrew packages, clones chiaki-ng into
+`third_party/` and builds libchiaki:
+
+```bash
+scripts/build-deps.sh
+```
+
+Then build and make the app:
+
+```bash
+cargo build --release && scripts/bundle-macos.sh
+```
+
+This makes `target/release/ConsoleCast.app`. Its libraries are linked in, so
+it runs on Macs without Homebrew, but it still needs ffmpeg
+(`brew install ffmpeg`). The app is signed only for the Mac that built it. To
+share it, sign it with a Developer ID and notarize it, or have people
+right-click it and choose **Open** the first time.
+
 ## Layout
 
 | Path | What it is |
@@ -105,10 +149,12 @@ when you share the app.
 | `csrc/lb_shim.c` | Small C layer over libchiaki (pairing and session) |
 | `src/chiaki.rs` | Safe Rust wrapper around the shim |
 | `src/psn.rs` | One-time PSN account ID lookup (OAuth code exchange) |
-| `src/streamer.rs` | ffmpeg pipeline: preview, then NVENC/AAC to Facebook RTMPS |
+| `src/streamer.rs` | ffmpeg pipeline: preview, then hardware H.264 (NVENC/AMF/QSV or VideoToolbox) + AAC to Facebook RTMPS |
 | `src/h264.rs` | Reads the stream's resolution, to confirm the PS5 really sends 1080p |
 | `src/app.rs` | The egui window: pairing, ready and live screens |
-| `scripts/build-deps.ps1` | Builds libchiaki and its C dependencies |
+| `scripts/build-deps.ps1` | Windows: builds libchiaki and its C dependencies |
+| `scripts/build-deps.sh` | macOS: installs the dependencies and builds libchiaki |
+| `scripts/bundle-macos.sh` | macOS: wraps the build in `ConsoleCast.app` |
 
 ## Credits
 

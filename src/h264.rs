@@ -114,7 +114,7 @@ fn has_recovery_point(sei: &[u8]) -> bool {
     false
 }
 
-fn nal_units(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn nal_units(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 3 <= buf.len() {

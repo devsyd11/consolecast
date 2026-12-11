@@ -25,7 +25,8 @@ pub struct Pairing {
 /// implementations must be quick and never block.
 pub trait SessionSink: Send + Sync {
     fn log(&self, level: LogLevel, msg: &str);
-    fn video(&self, annexb: &[u8], frames_lost: i32);
+    /// Returns true to ask the PS5 for a keyframe right away.
+    fn video(&self, annexb: &[u8], frames_lost: i32) -> bool;
     fn audio_format(&self, channels: u32, rate: u32);
     fn audio(&self, pcm: &[i16]);
     fn event(&self, event: SessionEvent);
@@ -74,9 +75,9 @@ unsafe extern "C" fn log_cb(level: c_int, msg: *const c_char, user: *mut c_void)
     s.log(level_from(level), &unsafe { cstr(msg) });
 }
 
-unsafe extern "C" fn video_cb(buf: *const u8, size: usize, lost: i32, _rec: bool, user: *mut c_void) {
+unsafe extern "C" fn video_cb(buf: *const u8, size: usize, lost: i32, _rec: bool, user: *mut c_void) -> bool {
     let data = unsafe { std::slice::from_raw_parts(buf, size) };
-    unsafe { sink(user) }.video(data, lost);
+    unsafe { sink(user) }.video(data, lost)
 }
 
 unsafe extern "C" fn audio_settings_cb(channels: u32, rate: u32, user: *mut c_void) {
@@ -226,7 +227,9 @@ mod tests {
 
     impl SessionSink for Recorder {
         fn log(&self, _level: LogLevel, _msg: &str) {}
-        fn video(&self, _annexb: &[u8], _frames_lost: i32) {}
+        fn video(&self, _annexb: &[u8], _frames_lost: i32) -> bool {
+            false
+        }
         fn audio_format(&self, _channels: u32, _rate: u32) {}
         fn audio(&self, _pcm: &[i16]) {}
         fn event(&self, event: SessionEvent) {

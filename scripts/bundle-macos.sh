@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Wraps the release build in target/release/ConsoleCast.app.
+#
+#   cargo build --release && scripts/bundle-macos.sh
+#
+# The bundle is ad-hoc signed: it runs on the Mac that built it. To share it,
+# sign it with a Developer ID and notarize it, or tell people to right-click
+# → Open the first time.
+
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+bin="$root/target/release/consolecast"
+app="$root/target/release/ConsoleCast.app"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
+
+[ -x "$bin" ] || { echo "Build first: cargo build --release" >&2; exit 1; }
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$bin" "$app/Contents/MacOS/ConsoleCast"
+
+# Icon: .icns from the 256 px PNG.
+iconset="$(mktemp -d)/ConsoleCast.iconset"
+mkdir -p "$iconset"
+for s in 16 32 64 128 256; do
+	sips -z $s $s "$root/assets/consolecast-256.png" --out "$iconset/icon_${s}x${s}.png" >/dev/null
+done
+cp "$iconset/icon_32x32.png" "$iconset/icon_16x16@2x.png"
+cp "$iconset/icon_64x64.png" "$iconset/icon_32x32@2x.png"
+cp "$iconset/icon_256x256.png" "$iconset/icon_128x128@2x.png"
+rm "$iconset/icon_64x64.png"
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/ConsoleCast.icns"
+
+cat >"$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>ConsoleCast</string>
+	<key>CFBundleDisplayName</key><string>ConsoleCast</string>
+	<key>CFBundleIdentifier</key><string>io.github.devsyd11.consolecast</string>
+	<key>CFBundleExecutable</key><string>ConsoleCast</string>
+	<key>CFBundleIconFile</key><string>ConsoleCast</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleVersion</key><string>$version</string>
+	<key>CFBundleShortVersionString</key><string>$version</string>
+	<key>LSMinimumSystemVersion</key><string>12.0</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>LSApplicationCategoryType</key><string>public.app-category.video</string>
+	<!-- No App Nap: macOS would slow ConsoleCast down whenever its window is
+	     hidden (e.g. behind Live Producer), stalling Remote Play and the stream. -->
+	<key>NSAppSleepDisabled</key><true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>ConsoleCast connects to your PS5 on your home network with Remote Play.</string>
+</dict>
+</plist>
+EOF
+
+codesign --force --sign - "$app"
+echo "Made $app"

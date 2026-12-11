@@ -1,4 +1,5 @@
-//! Settings saved in %APPDATA%\ConsoleCast\config.json.
+//! Settings saved in ConsoleCast/config.json under the OS config folder:
+//! %APPDATA% on Windows, ~/Library/Application Support on macOS.
 
 use crate::chiaki::Pairing;
 use anyhow::{anyhow, Context, Result};
@@ -70,7 +71,7 @@ pub struct Config {
     pub pairing: Option<SavedPairing>,
     pub stream_key: String,
     pub quality: Quality,
-    /// Optional full path to ffmpeg.exe; empty = next to the app, then PATH.
+    /// Optional full path to ffmpeg; empty = next to the app, then PATH.
     pub ffmpeg_path: String,
 }
 

@@ -15,10 +15,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Atomic swap of the IDR flag: InterlockedExchange on Windows (cl.exe has no
+// usable <stdatomic.h>), the GCC/Clang builtin elsewhere (macOS).
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h> // InterlockedExchange
+#include <windows.h>
+typedef volatile LONG lb_flag;
+#define LB_XCHG(p, v) InterlockedExchange((p), (v))
+#else
+typedef volatile int lb_flag;
+#define LB_XCHG(p, v) __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
+#endif
 
 #define LB_LOG_MASK (CHIAKI_LOG_INFO | CHIAKI_LOG_WARNING | CHIAKI_LOG_ERROR)
 
@@ -115,15 +124,16 @@ struct lb_session
 	// libchiaki's connection to the PS5 (takion) only exists while video is
 	// flowing, so the request is only safe to send from the video thread
 	// itself - the same place libchiaki sends its own IDR requests from.
-	volatile LONG idr_wanted;
+	lb_flag idr_wanted;
 };
 
 static bool video_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
 {
 	lb_session *s = user;
+	bool want_idr = false;
 	if(s->cb.video)
-		s->cb.video(buf, buf_size, frames_lost, frame_recovered, s->cb.user);
-	if(InterlockedExchange(&s->idr_wanted, 0))
+		want_idr = s->cb.video(buf, buf_size, frames_lost, frame_recovered, s->cb.user);
+	if(LB_XCHG(&s->idr_wanted, 0) || want_idr)
 		chiaki_session_request_idr(&s->session);
 	return true;
 }
@@ -234,10 +244,10 @@ lb_session *lb_session_start(const lb_connect *c, const lb_callbacks *cb, int *e
 void lb_session_request_idr(lb_session *s)
 {
 	// Never call chiaki_session_request_idr here: before the stream is up (or
-	// after it ended) its takion mutexes don't exist and Windows kills the
-	// process with an access violation in ntdll.
+	// after it ended) its takion mutexes don't exist and the process crashes
+	// (an access violation in ntdll on Windows).
 	if(s && s->started)
-		InterlockedExchange(&s->idr_wanted, 1);
+		LB_XCHG(&s->idr_wanted, 1);
 }
 
 void lb_session_stop(lb_session *s)

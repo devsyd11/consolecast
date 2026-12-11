@@ -10,7 +10,7 @@ pub type lb_video_cb = unsafe extern "C" fn(
     frames_lost: i32,
     recovered: bool,
     user: *mut c_void,
-);
+) -> bool;
 pub type lb_audio_settings_cb = unsafe extern "C" fn(channels: u32, rate: u32, user: *mut c_void);
 pub type lb_audio_cb = unsafe extern "C" fn(pcm: *const i16, sample_count: usize, user: *mut c_void);
 pub type lb_event_cb =

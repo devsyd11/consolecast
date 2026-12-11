@@ -97,6 +97,10 @@ struct Hub {
     /// Peak audio level since the UI last looked (f32 bits, 0..1).
     audio_peak: AtomicU32,
     keyframe_needed: AtomicBool,
+    /// When a keyframe was last requested, and how many so far (shared by the
+    /// video thread and the UI, at most one request a second).
+    last_idr: Mutex<Option<Instant>>,
+    idr_requests: AtomicU32,
     /// Latest SPS/PPS from the PS5, to prime encoders that start mid-session.
     param_sets: Mutex<Option<Vec<u8>>>,
     /// Frames received this session (for the first-frames diagnostics).
@@ -105,8 +109,23 @@ struct Hub {
 }
 
 impl Hub {
+    /// True (and counted, and logged) if a keyframe request may go out now.
+    fn keyframe_request_due(&self) -> bool {
+        let mut last = self.last_idr.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        let n = self.idr_requests.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 5 || n % 30 == 0 {
+            self.push_log(format!("Asking the PS5 for a keyframe (request {n})"));
+        }
+        true
+    }
+
     fn new(ctx: egui::Context) -> Hub {
-        // Fresh log file each run: %APPDATA%\ConsoleCast\consolecast.log
+        // Fresh log file each run: consolecast.log next to config.json
         // Tests leave the app's own log file alone.
         let log_file = if cfg!(test) { None } else { Some(config::Config::path()) };
         let log_file = log_file
@@ -124,6 +143,8 @@ impl Hub {
             audio_fmt: Mutex::new((2, 48_000)),
             audio_peak: AtomicU32::new(0),
             keyframe_needed: AtomicBool::new(false),
+            last_idr: Mutex::new(None),
+            idr_requests: AtomicU32::new(0),
             param_sets: Mutex::new(None),
             frames_seen: AtomicU32::new(0),
             log_file: Mutex::new(log_file),
@@ -160,7 +181,7 @@ impl SessionSink for Hub {
         self.push_log(format!("[{tag}] {msg}"));
     }
 
-    fn video(&self, annexb: &[u8], frames_lost: i32) {
+    fn video(&self, annexb: &[u8], frames_lost: i32) -> bool {
         let now = Instant::now();
         let n = self.frames_seen.fetch_add(1, Ordering::Relaxed);
         if n < 5 || (frames_lost > 0 && n < 600) {
@@ -184,6 +205,7 @@ impl SessionSink for Hub {
                 inc.window_start = Some(now);
             }
         }
+        let mut want_keyframe = false;
         if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
             let waiting = p.waiting_for_keyframe();
             let ps = self.param_sets.lock().unwrap().clone();
@@ -192,7 +214,13 @@ impl SessionSink for Hub {
             } else if waiting && !p.waiting_for_keyframe() {
                 self.push_log(format!("Keyframe found at frame {n} ({}), video flowing to ffmpeg", h264::describe(annexb)));
             }
+            want_keyframe = p.waiting_for_keyframe();
         }
+        // Ask from this thread, not the UI's: macOS doesn't draw hidden
+        // windows, so the UI loop can stall for many seconds while the window
+        // is behind Live Producer - Facebook then got no video and ended the
+        // stream.
+        want_keyframe && self.keyframe_request_due()
     }
 
     fn audio_format(&self, channels: u32, rate: u32) {
@@ -253,6 +281,8 @@ pub struct ConsoleCastApp {
     stop_requested: bool,
     preview: Arc<Mutex<Preview>>,
     preview_seq: u64,
+    /// Spare frame buffer swapped with the preview's, so frames are reused.
+    preview_buf: Vec<u8>,
     texture: Option<egui::TextureHandle>,
     logo: Option<egui::TextureHandle>,
     stats: Arc<Mutex<Stats>>,
@@ -261,8 +291,6 @@ pub struct ConsoleCastApp {
     encoder_ready: Option<Result<Encoder, String>>,
     fb_check: Option<Task<()>>,
     fb_ok: Option<Result<(), String>>,
-    last_idr_request: Instant,
-    idr_requests: u32,
     show_key: bool,
     show_log: bool,
     error: Option<String>,
@@ -307,6 +335,7 @@ impl ConsoleCastApp {
             stop_requested: false,
             preview: Arc::new(Mutex::new(Preview::default())),
             preview_seq: 0,
+            preview_buf: Vec::new(),
             texture: None,
             logo: None,
             stats: Arc::new(Mutex::new(Stats::default())),
@@ -315,8 +344,6 @@ impl ConsoleCastApp {
             encoder_ready: None,
             fb_check,
             fb_ok: None,
-            last_idr_request: Instant::now(),
-            idr_requests: 0,
             show_key: false,
             show_log: false,
             error: None,
@@ -356,7 +383,7 @@ impl ConsoleCastApp {
             return;
         };
         let Some(ffmpeg) = self.ffmpeg.clone() else {
-            self.error = Some("ffmpeg.exe wasn't found. Put it next to ConsoleCast.exe or on your PATH.".into());
+            self.error = Some(streamer::FFMPEG_MISSING.into());
             return;
         };
         *self.hub.incoming.lock().unwrap() = Incoming::default();
@@ -486,6 +513,20 @@ impl ConsoleCastApp {
             }
         }
 
+        // The PS5 stopped sending video but Remote Play never reported the
+        // session as ended (it keeps retrying a connection the PS5 dropped).
+        if matches!(self.conn(), Conn::Connected) {
+            let last = self.hub.incoming.lock().unwrap().last_frame;
+            if last.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
+                self.hub.push_log("No video from the PS5 for 10 seconds: treating the connection as lost".into());
+                *self.hub.conn.lock().unwrap() = Conn::Ended(Some(
+                    "The PS5 stopped sending video: the network connection to it dropped. \
+                     If your Mac or PS5 is on Wi-Fi, try a wired connection or 720p60, then connect again."
+                        .into(),
+                ));
+            }
+        }
+
         // ffmpeg died while live (bad stream key, Facebook closed the stream…).
         if self.live {
             let exited = self.stats.lock().unwrap().exited.clone();
@@ -501,15 +542,11 @@ impl ConsoleCastApp {
         }
 
         let waiting = self.hub.pipeline.lock().unwrap().as_ref().is_some_and(|p| p.waiting_for_keyframe());
-        if (self.hub.keyframe_needed.swap(false, Ordering::Relaxed) || waiting)
-            && self.last_idr_request.elapsed() > Duration::from_secs(1)
-        {
+        // Fallback for when no video is arriving to request it from.
+        if self.hub.keyframe_needed.swap(false, Ordering::Relaxed) || waiting {
             if let Some(s) = &self.session {
-                s.request_keyframe();
-                self.last_idr_request = Instant::now();
-                self.idr_requests += 1;
-                if self.idr_requests <= 5 || self.idr_requests % 30 == 0 {
-                    self.hub.push_log(format!("Asking the PS5 for a keyframe (request {})", self.idr_requests));
+                if self.hub.keyframe_request_due() {
+                    s.request_keyframe();
                 }
             }
         }
@@ -524,17 +561,22 @@ impl ConsoleCastApp {
             }
         }
 
-        // Preview frame → texture.
-        let p = self.preview.lock().unwrap();
-        if p.seq != self.preview_seq && p.rgba.len() == PREVIEW_W * PREVIEW_H * 4 {
+        // Preview frame → texture. Take the frame out quickly and convert it
+        // after unlocking, so ffmpeg's preview reader is never held up.
+        let mut p = self.preview.lock().unwrap();
+        let fresh = (p.seq != self.preview_seq && p.rgba.len() == PREVIEW_W * PREVIEW_H * 4).then(|| {
             self.preview_seq = p.seq;
-            let img = egui::ColorImage::from_rgba_unmultiplied([PREVIEW_W, PREVIEW_H], &p.rgba);
+            std::mem::replace(&mut p.rgba, std::mem::take(&mut self.preview_buf))
+        });
+        drop(p);
+        if let Some(rgba) = fresh {
+            let img = egui::ColorImage::from_rgba_unmultiplied([PREVIEW_W, PREVIEW_H], &rgba);
+            self.preview_buf = rgba;
             match &mut self.texture {
                 Some(t) => t.set(img, PREVIEW_TEXTURE),
                 None => self.texture = Some(ctx.load_texture("preview", img, PREVIEW_TEXTURE)),
             }
         }
-        drop(p);
 
         if self.session.is_some() || self.encoder.is_some() || self.fb_check.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -813,7 +855,7 @@ impl ConsoleCastApp {
         let (enc, enc_hint) = match &self.encoder_ready {
             Some(Ok(e)) => (e.label().split(" · ").next().unwrap_or("—").to_string(), "H.264 hardware encode".to_string()),
             Some(Err(_)) => ("Unavailable".into(), "Check ffmpeg".into()),
-            None if self.ffmpeg.is_none() => ("No ffmpeg".into(), "Put ffmpeg.exe next to the app".into()),
+            None if self.ffmpeg.is_none() => ("No ffmpeg".into(), streamer::FFMPEG_HINT.into()),
             None => ("Checking…".into(), String::new()),
         };
         let cards = [
@@ -886,7 +928,7 @@ impl ConsoleCastApp {
         };
         drop(inc);
         let enc = match (&self.ffmpeg, &self.encoder_ready) {
-            (None, _) => (Check::Warn, "ffmpeg.exe not found".to_string()),
+            (None, _) => (Check::Warn, format!("{} not found", streamer::FFMPEG_EXE)),
             (_, Some(Ok(e))) => (Check::Ok, format!("GPU encoder ready ({})", e.label().split(" · ").next().unwrap_or(""))),
             (_, Some(Err(e))) => (Check::Warn, format!("Encoder problem: {e}")),
             _ => (Check::Wait, "Checking the video encoder…".into()),
@@ -1282,17 +1324,37 @@ impl ConsoleCastApp {
 
 // ------------------------------------------------------------------- widgets
 
+/// The banner's close button. Helvetica Neue (macOS) has no "✕", only "×".
+const DISMISS_GLYPH: &str = if cfg!(target_os = "macos") { "×" } else { "✕" };
+
+/// The system UI font: (file, index in a .ttc collection) for body and headings.
+#[cfg(windows)]
+const UI_FONTS: [(&str, u32); 2] = [("C:\\Windows\\Fonts\\segoeui.ttf", 0), ("C:\\Windows\\Fonts\\seguisb.ttf", 0)];
+/// Helvetica Neue regular (face 0) and medium (face 10). San Francisco is a
+/// variable font that egui would only draw at its default weight.
+#[cfg(target_os = "macos")]
+const UI_FONTS: [(&str, u32); 2] =
+    [("/System/Library/Fonts/HelveticaNeue.ttc", 0), ("/System/Library/Fonts/HelveticaNeue.ttc", 10)];
+#[cfg(not(any(windows, target_os = "macos")))]
+const UI_FONTS: [(&str, u32); 0] = [];
+
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let read = |name: &str| std::fs::read(format!("C:\\Windows\\Fonts\\{name}")).ok();
+    let read = |(path, index): (&str, u32)| {
+        std::fs::read(path).ok().map(|b| {
+            let mut f = egui::FontData::from_owned(b);
+            f.index = index;
+            Arc::new(f)
+        })
+    };
     let mut heading_fonts = Vec::new();
-    if let Some(b) = read("segoeui.ttf") {
-        fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(b)));
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
+    if let Some(f) = UI_FONTS.first().copied().and_then(read) {
+        fonts.font_data.insert("ui".into(), f);
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".into());
     }
-    if let Some(b) = read("seguisb.ttf") {
-        fonts.font_data.insert("segoe-sb".into(), Arc::new(egui::FontData::from_owned(b)));
-        heading_fonts.push("segoe-sb".to_string());
+    if let Some(f) = UI_FONTS.get(1).copied().and_then(read) {
+        fonts.font_data.insert("ui-sb".into(), f);
+        heading_fonts.push("ui-sb".to_string());
     }
     // Fall back to the body font (and egui's own fonts for symbols).
     heading_fonts.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
@@ -1515,7 +1577,7 @@ fn banner(ui: &mut egui::Ui, text: &str, error: bool) -> bool {
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(RichText::new(text).size(13.0).color(fg)).wrap());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.add(egui::Button::new(RichText::new("✕").color(fg)).frame(false)).on_hover_text("Dismiss").clicked() {
+                if ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(fg)).frame(false)).on_hover_text("Dismiss").clicked() {
                     dismissed = true;
                 }
             });
@@ -1594,7 +1656,7 @@ fn friendly_live_error(ffmpeg_lines: &str) -> String {
          (keys change for each live video unless you turn on \"Use persistent stream key\")."
     } else if l.contains("error opening output") || l.contains("connection reset") || l.contains("i/o error") {
         "Couldn't keep a connection to Facebook's live server. Check your internet connection and that the stream key is current, then try again."
-    } else if l.contains("broken pipe") || l.contains("10054") || l.contains("10053") {
+    } else if l.contains("broken pipe") || l.contains("end of file") || l.contains("10054") || l.contains("10053") {
         "Facebook closed the connection. The live video may have ended on Facebook, or the key was used somewhere else."
     } else {
         "The Facebook stream stopped."
@@ -1633,9 +1695,11 @@ mod tests {
         assert!(msg.starts_with("Facebook refused the stream key"));
         assert!(friendly_live_error(line).starts_with("Couldn't keep a connection"));
         assert!(!friendly_live_error(line).contains("FB-123"));
+        let eof = "[vost#0:0/h264_videotoolbox @ 0] Error submitting a packet to the muxer: End of file";
+        assert!(friendly_live_error(eof).starts_with("Facebook closed the connection"));
     }
 
-    /// Connects to the PS5 saved in %APPDATA%\ConsoleCast\config.json and
+    /// Connects to the PS5 saved in ConsoleCast's config.json and
     /// checks that video reaches the preview. Needs the PS5 on and no other
     /// Remote Play session open:  cargo test --release real_ps5 -- --ignored --nocapture
     #[test]

@@ -695,6 +695,7 @@ dependencies = [
  "dirs",
  "eframe",
  "embed-resource",
+ "libc",
  "open",
  "serde",
  "serde_json",

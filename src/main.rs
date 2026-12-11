@@ -7,6 +7,7 @@ mod chiaki;
 mod config;
 mod cpuid;
 mod ffi;
+mod flv;
 mod h264;
 mod psn;
 mod streamer;

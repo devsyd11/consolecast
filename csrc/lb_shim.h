@@ -11,7 +11,9 @@ extern "C" {
 
 /* Mirrors ChiakiLogLevel bits: 1 = error, 2 = warning, 4 = info. */
 typedef void (*lb_log_cb)(int level, const char *msg, void *user);
-typedef void (*lb_video_cb)(const uint8_t *buf, size_t size, int32_t frames_lost, bool recovered, void *user);
+// Returns true to ask the PS5 for a keyframe. Requested from the video thread
+// itself, so it works even when the app's window isn't being drawn.
+typedef bool (*lb_video_cb)(const uint8_t *buf, size_t size, int32_t frames_lost, bool recovered, void *user);
 typedef void (*lb_audio_settings_cb)(uint32_t channels, uint32_t rate, void *user);
 /* Interleaved signed 16-bit PCM; sample_count counts every channel's samples. */
 typedef void (*lb_audio_cb)(const int16_t *pcm, size_t sample_count, void *user);
