@@ -448,8 +448,12 @@ impl Pipeline {
             let l = TcpListener::bind("127.0.0.1:0").context("opening the audio socket")?;
             let port = l.local_addr()?.port();
             let (ch, rate) = audio_fmt;
+            // Raw PCM needs no analysing: without these ffmpeg reads ~4 s of
+            // it before opening the next input, holding the stream (and the
+            // camera, which connects after) back that long.
             args.extend([
                 "-thread_queue_size".into(), "1024".into(),
+                "-probesize".into(), "32".into(), "-analyzeduration".into(), "0".into(),
                 "-f".into(), "s16le".into(),
                 "-ar".into(), rate.to_string(),
                 "-ch_layout".into(), (if ch == 1 { "mono" } else { "stereo" }).into(),
@@ -470,6 +474,10 @@ impl Pipeline {
                 args.extend([
                     "-thread_queue_size".into(),
                     "64".into(),
+                    "-probesize".into(),
+                    "32".into(),
+                    "-analyzeduration".into(),
+                    "0".into(),
                     "-f".into(),
                     "rawvideo".into(),
                     "-pix_fmt".into(),
