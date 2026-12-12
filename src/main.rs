@@ -14,6 +14,7 @@ mod flv;
 mod h264;
 mod psn;
 mod streamer;
+mod toast;
 mod studio;
 
 /// The app icon (Sample A), also used for the sidebar logo.

@@ -368,6 +368,9 @@ impl CamOverlay {
 pub struct Preview {
     pub seq: u64,
     pub rgba: Vec<u8>,
+    /// Last time a picture showed the console's "Remote Play connected"
+    /// notification (see `toast`).
+    pub toast_seen: Option<Instant>,
 }
 
 #[derive(Default, Clone)]
@@ -585,7 +588,11 @@ impl Pipeline {
         threads.push(std::thread::spawn(move || {
             let mut frame = vec![0u8; PREVIEW_W * PREVIEW_H * 4];
             while stdout.read_exact(&mut frame).is_ok() {
+                let toast = crate::toast::visible(&frame, PREVIEW_W, PREVIEW_H);
                 let Ok(mut p) = preview.try_lock() else { continue };
+                if toast {
+                    p.toast_seen = Some(Instant::now());
+                }
                 std::mem::swap(&mut p.rgba, &mut frame);
                 p.seq += 1;
                 drop(p);

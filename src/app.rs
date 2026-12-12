@@ -171,6 +171,11 @@ struct Hub {
     /// each connection. Until this time, live pipelines get the reconnect
     /// card instead of PS5 video, so viewers never see that message.
     hide_until: Mutex<Option<Instant>>,
+    /// When the console last connected: the notification is looked for in
+    /// the preview for a minute after that (it only comes with a connection).
+    connected_at: Mutex<Option<Instant>>,
+    /// The decoded preview pictures, where the notification is spotted.
+    preview: Arc<Mutex<Preview>>,
     /// The "Reconnecting to the console" keyframe for this size, made once.
     slate: Mutex<Option<((u32, u32), Arc<Vec<u8>>)>>,
     /// The microphone, mixed into the game audio of every live stream.
@@ -224,10 +229,19 @@ impl Hub {
             session_gen: AtomicU32::new(0),
             bad_moments: Mutex::new(VecDeque::new()),
             hide_until: Mutex::new(None),
+            connected_at: Mutex::new(None),
+            preview: Arc::new(Mutex::new(Preview::default())),
             slate: Mutex::new(None),
             mic: Arc::new(MicBus::default()),
             log_file: Mutex::new(log_file),
         }
+    }
+
+    /// The console's notification was in the preview just now (allowing for
+    /// the preview's decoding delay and the notification fading out).
+    fn toast_showing(&self, now: Instant) -> bool {
+        let recent = self.connected_at.lock().unwrap().is_some_and(|t| now.duration_since(t) < PS5_MESSAGE_WATCH);
+        recent && self.preview.lock().unwrap().toast_seen.is_some_and(|t| now.duration_since(t) < PS5_MESSAGE_LINGER)
     }
 
     fn push_log(&self, line: String) {
@@ -364,7 +378,7 @@ impl SessionSink for Hub {
             self.feed(p, "Preview", annexb, n, ps.as_deref());
         }
         // "Remote Play connected" is on screen: viewers get the card instead.
-        let hiding = self.hide_until.lock().unwrap().is_some_and(|t| now < t);
+        let hiding = self.hide_until.lock().unwrap().is_some_and(|t| now < t) || self.toast_showing(now);
         if !hiding {
             for o in self.outputs.lock().unwrap().iter() {
                 self.feed(&o.pipe, o.name, annexb, n, ps.as_deref());
@@ -402,6 +416,8 @@ impl SessionSink for Hub {
         match event {
             SessionEvent::Connected => {
                 *self.hide_until.lock().unwrap() = Some(Instant::now() + PS5_MESSAGE_HIDE);
+                *self.connected_at.lock().unwrap() = Some(Instant::now());
+                self.preview.lock().unwrap().toast_seen = None;
                 *self.conn.lock().unwrap() = Conn::Connected;
                 self.push_log("Connected to the console".into());
             }
@@ -518,6 +534,7 @@ impl ConsoleCastApp {
         let ctx = cc.egui_ctx.clone();
         let hub = Arc::new(Hub::new(ctx.clone()));
         let studio = Studio::new(ctx.clone(), hub.mic.clone());
+        let preview = hub.preview.clone();
         let ffmpeg = streamer::find_ffmpeg(&cfg.ffmpeg_path);
         let encoder = ffmpeg.clone().map(|f| spawn_task(&ctx, move || Ok(streamer::detect_encoder(&f))));
         let net_check = Some(check_servers(&ctx, &cfg));
@@ -539,7 +556,7 @@ impl ConsoleCastApp {
             upgrade_backoff: 0,
             stepped_up_last: false,
             stop_requested: false,
-            preview: Arc::new(Mutex::new(Preview::default())),
+            preview,
             preview_seq: 0,
             preview_buf: Vec::new(),
             texture: None,
@@ -3345,6 +3362,12 @@ fn hide_stream_key(line: &str) -> String {
 /// How long after each Remote Play connection the PS5's own
 /// "Remote Play connected" message is kept off the live stream.
 const PS5_MESSAGE_HIDE: Duration = Duration::from_secs(7);
+/// After that, the stream stays on the card while the notification is seen
+/// in the preview (it can stay up longer, or come late behind another
+/// notification), for up to a minute after connecting…
+const PS5_MESSAGE_WATCH: Duration = Duration::from_secs(60);
+/// …and for this long after it was last seen, as it fades out.
+const PS5_MESSAGE_LINGER: Duration = Duration::from_millis(1500);
 
 /// "1080p60 · 15 Mbps" for a `Quality::ps5_levels` entry.
 fn level_label((_, h, fps, kbps): (u32, u32, u32, u32)) -> String {
