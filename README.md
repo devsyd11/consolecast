@@ -10,11 +10,34 @@ capped at its 6 Mbps limit). If one platform drops, the others stay live.
 It runs on **Windows** and **macOS**. You keep playing on your TV
 with your controller as usual.
 
-![ConsoleCast's Stream screen](docs-screenshot-main.png)
+![A tour of ConsoleCast: the Consoles, Stream and Destinations screens, then a framed webcam on the Camera & mic screen](docs/demo.gif)
+
+*The tour shows the Consoles, Stream and Destinations screens. On the Camera & mic
+screen, the webcam goes into the Gamer HUD, Circle, Glitch and Esports frames,
+changes colour and gets a gamertag. The test picture stands in for a webcam.*
+
+## How it works
+
+1. **Connect.** ConsoleCast finds your PS5 on the network (and can wake it
+   from rest mode) and starts a Remote Play session with it. The PS5 sends its
+   picture as H.264 at 1080p60 and its sound as Opus.
+2. **Watch.** The picture is decoded for the preview, so you can see exactly
+   what will go out. The PS5's "Remote Play connected" message is spotted
+   there and kept off the stream while it's on screen.
+3. **Add yourself.** If the camera is on, your webcam is fitted into the
+   frame you picked (with your gamertag) and laid over the game. Your
+   microphone is mixed into the game sound, with noise suppression and the
+   game turned down while you talk.
+4. **Go live.** Each platform you turned on gets its own ffmpeg. That ffmpeg
+   encodes on your GPU (NVENC, AMD AMF, Intel QSV or VideoToolbox) at the
+   platform's bitrate and sends the stream over RTMP(S). If one platform
+   drops, the others keep going. If the PS5 drops, viewers see a
+   "Reconnecting" card until it's back.
 
 ```
 PS5 ──Remote Play (H.264 1080p60 + Opus)──▶ ConsoleCast ──ffmpeg (NVENC / VideoToolbox, AAC)──▶ Facebook / Twitch / YouTube / Kick / RTMP
-                                                                                (one ffmpeg per platform)
+                                   ▲                                              (one ffmpeg per platform)
+                  webcam + frame, microphone
 ```
 
 > **Unofficial.** ConsoleCast is not affiliated with, made by or endorsed by
@@ -187,6 +210,10 @@ right-click it and choose **Open** the first time.
 | `src/streamer.rs` | ffmpeg pipelines: the preview, and one hardware H.264 (NVENC/AMF/QSV or VideoToolbox) + AAC RTMP(S) output per platform |
 | `src/flv.rs` | macOS: wraps the PS5's video in FLV with arrival timestamps for ffmpeg |
 | `src/h264.rs` | Reads the stream's resolution, to confirm the PS5 really sends 1080p |
+| `src/toast.rs` | Spots the PS5's "Remote Play connected" message so it stays off the stream |
+| `src/capture.rs` | Webcam and microphone through ffmpeg (DirectShow or AVFoundation), and the mic mix |
+| `src/frames.rs` | The built-in gamer frames, your own PNG frames, and the gamertag plate |
+| `src/studio.rs` | Keeps the webcam, mic and frame in step with the settings |
 | `src/app.rs` | The egui window: pairing, ready and live screens |
 | `scripts/build-deps.ps1` | Windows: builds libchiaki and its C dependencies |
 | `scripts/build-deps.sh` | macOS: installs the dependencies and builds libchiaki |
