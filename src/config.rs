@@ -671,6 +671,8 @@ pub struct CameraSettings {
     pub pos: Option<[f32; 2]>,
     /// Bigger or smaller than `size` (dragging its corner).
     pub scale: f32,
+    /// Green screen and colour effects on the webcam picture.
+    pub fx: CamEffects,
     /// Frames the user added (copies in %APPDATA%\ConsoleCast\frames).
     pub custom_frames: Vec<String>,
     /// The one used by `FrameStyle::Custom`.
@@ -692,13 +694,84 @@ impl Default for CameraSettings {
             size: CamSize::Medium,
             pos: None,
             scale: 1.0,
+            fx: CamEffects::default(),
             custom_frames: Vec::new(),
             custom_frame: String::new(),
         }
     }
 }
 
+/// Which colour a green screen removes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum KeyMode {
+    #[default]
+    Off,
+    Green,
+    Blue,
+    /// `CamEffects::key_color`.
+    Color,
+}
+
+impl KeyMode {
+    pub const ALL: [KeyMode; 4] = [KeyMode::Off, KeyMode::Green, KeyMode::Blue, KeyMode::Color];
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyMode::Off => "Off",
+            KeyMode::Green => "Green",
+            KeyMode::Blue => "Blue",
+            KeyMode::Color => "Other",
+        }
+    }
+}
+
+/// Effects on the webcam picture (see `camfx`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CamEffects {
+    pub key: KeyMode,
+    pub key_color: [u8; 3],
+    /// How close to the key colour a pixel must be to go see-through.
+    pub similarity: f32,
+    /// How softly the edge fades.
+    pub smoothness: f32,
+    /// Take the key colour's cast off the edges.
+    pub spill: bool,
+    /// -0.5..0.5 (0 = as captured).
+    pub brightness: f32,
+    /// 0.5..2 (1 = as captured).
+    pub contrast: f32,
+    /// 0..2 (1 = as captured).
+    pub saturation: f32,
+    /// A .cube colour look; empty = none.
+    pub lut: String,
+    /// How much of the look (0..1).
+    pub lut_mix: f32,
+}
+
+impl Default for CamEffects {
+    fn default() -> Self {
+        CamEffects {
+            key: KeyMode::Off,
+            key_color: [0x00, 0xB1, 0x40],
+            similarity: 0.12,
+            smoothness: 0.08,
+            spill: true,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            lut: String::new(),
+            lut_mix: 1.0,
+        }
+    }
+}
+
 impl CameraSettings {
+    /// The settings the frame's picture depends on (not where it goes, or
+    /// the effects on the webcam picture), to know when to redraw it.
+    pub fn art_key(&self) -> CameraSettings {
+        CameraSettings { pos: None, scale: 1.0, fx: CamEffects::default(), ..self.clone() }
+    }
+
     pub const SCALES: std::ops::RangeInclusive<f32> = 0.4..=3.0;
 
     /// Where the framed webcam goes on a 16:9 picture, as (x, y, width,

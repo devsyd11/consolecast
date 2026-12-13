@@ -2,7 +2,8 @@
 //! with the settings, and produces the framed-webcam sprite 30 times a
 //! second for the preview and the live streams.
 
-use crate::capture::{self, Camera, Devices, Mic, MicBus, MixSettings};
+use crate::camfx::{Fx, Lut};
+use crate::capture::{self, Camera, CamFrame, Devices, Mic, MicBus, MixSettings};
 use crate::config::{AudioSource, CameraSettings, MicSettings};
 use crate::frames::{self, Art};
 use crate::streamer::{CamOverlay, Sprite, SpriteSlot};
@@ -27,6 +28,10 @@ pub struct Studio {
     /// The webcam the compositor reads from.
     cam_src: Shared<Option<Shared<capture::CamFrame>>>,
     voice_glow: Arc<AtomicBool>,
+    /// Green screen and colour effects, applied by the compositor.
+    fx: Shared<Fx>,
+    /// Why the LUT couldn't be used.
+    pub fx_error: Option<String>,
     compositor: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     /// The sprite is see-through at this size (camera off).
     blank_size: Option<(u32, u32)>,
@@ -59,6 +64,8 @@ impl Studio {
             building: Arc::new(AtomicBool::new(false)),
             cam_src: Arc::new(Mutex::new(None)),
             voice_glow: Arc::new(AtomicBool::new(true)),
+            fx: Arc::new(Mutex::new(Fx::default())),
+            fx_error: None,
             compositor: None,
             blank_size: None,
             applied_cam: None,
@@ -224,16 +231,18 @@ impl Studio {
                 };
                 self.blank_size = Some(size);
             }
-            self.applied_cam = Some(cam.clone());
+            self.applied_cam = Some(cam.art_key());
             self.cam_error = None;
             return;
         }
         self.voice_glow.store(cam.glow_on_talk, Ordering::Relaxed);
-        if self.applied_cam.as_ref() != Some(cam)
+        self.sync_fx(&cam.fx);
+        let key = cam.art_key();
+        if self.applied_cam.as_ref() != Some(&key)
             || self.art.lock().unwrap().is_none() && !self.building()
         {
-            self.build_art(ffmpeg.cloned(), cam.clone());
-            self.applied_cam = Some(cam.clone());
+            self.build_art(ffmpeg.cloned(), key.clone());
+            self.applied_cam = Some(key);
         }
         if self.compositor.is_none() {
             self.blank_size = None;
@@ -365,19 +374,41 @@ impl Studio {
         });
     }
 
+    /// Hands new effect settings to the compositor (reading a new LUT file).
+    fn sync_fx(&mut self, want: &crate::config::CamEffects) {
+        let mut fx = self.fx.lock().unwrap();
+        if fx.settings == *want {
+            return;
+        }
+        if fx.settings.lut != want.lut {
+            fx.lut = None;
+            self.fx_error = None;
+            if !want.lut.is_empty() {
+                match Lut::load(Path::new(&want.lut)) {
+                    Ok(l) => fx.lut = Some(Arc::new(l)),
+                    Err(e) => self.fx_error = Some(e),
+                }
+            }
+        }
+        fx.settings = want.clone();
+    }
+
     fn start_compositor(&mut self) {
         let stop = Arc::new(AtomicBool::new(false));
-        let (art, src, sprite, bus, glow, stop2) = (
+        let (art, src, sprite, bus, glow, fx, stop2) = (
             self.art.clone(),
             self.cam_src.clone(),
             self.sprite.clone(),
             self.mic_bus.clone(),
             self.voice_glow.clone(),
+            self.fx.clone(),
             stop.clone(),
         );
         let handle = std::thread::spawn(move || {
             let step = Duration::from_secs_f64(1.0 / 30.0);
             let mut next = Instant::now();
+            // The webcam picture with the effects on it.
+            let mut fixed = CamFrame::default();
             while !stop2.load(Ordering::Relaxed) {
                 let now = Instant::now();
                 if next > now {
@@ -394,7 +425,19 @@ impl Studio {
                 };
                 let frame = src.lock().unwrap().clone();
                 let mut out = Vec::with_capacity((art.w * art.h * 4) as usize);
+                let fx = fx.lock().unwrap().clone();
                 match &frame {
+                    Some(f) if !fx.is_plain() => {
+                        {
+                            let f = f.lock().unwrap();
+                            fixed.seq = f.seq;
+                            (fixed.w, fixed.h) = (f.w, f.h);
+                            fixed.rgba.clear();
+                            fixed.rgba.extend_from_slice(&f.rgba);
+                        }
+                        fx.apply(&mut fixed.rgba);
+                        frames::compose(&art, (fixed.seq > 0).then_some(&fixed), voice, &mut out);
+                    }
                     Some(f) => {
                         let f = f.lock().unwrap();
                         frames::compose(&art, (f.seq > 0).then_some(&*f), voice, &mut out);

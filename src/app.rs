@@ -3954,6 +3954,19 @@ fn level_bars(ui: &mut egui::Ui, levels: &VecDeque<f32>, on: bool) {
     }
 }
 
+/// A labelled slider with its value on the right; true when moved.
+fn fx_slider(ui: &mut egui::Ui, label: &str, value: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(LABEL));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(value).size(12.0).color(MUTED));
+        });
+    });
+    ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+    ui.add(egui::Slider::new(v, range).show_value(false)).changed()
+}
+
 /// A labelled switch on one row; true when flipped.
 fn switch_row(ui: &mut egui::Ui, text: &str, on: &mut bool, enabled: bool) -> bool {
     let mut changed = false;
@@ -4433,9 +4446,84 @@ impl ConsoleCastApp {
             "Or drag the camera on the preview to put it anywhere, and drag its corner to resize it."
         };
         ui.label(RichText::new(t).size(12.0).color(DIM));
+        ui.add_space(10.0);
+        dirty |= self.camera_effects(ui);
         if dirty {
             self.settings_dirty = true;
         }
+    }
+
+    /// Green screen, colour correction and a LUT look for the webcam.
+    fn camera_effects(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut dirty = false;
+        let fx = &mut self.cfg.camera.fx;
+        field_label(ui, "Green screen");
+        let labels: Vec<&str> = config::KeyMode::ALL.iter().map(|k| k.label()).collect();
+        let cur = config::KeyMode::ALL.iter().position(|k| *k == fx.key).unwrap_or(0);
+        ui.scope(|ui| {
+            ui.set_width(ui.available_width() - 8.0);
+            if let Some(i) = segmented(ui, &labels, cur, true) {
+                fx.key = config::KeyMode::ALL[i];
+                dirty = true;
+            }
+        });
+        if fx.key != config::KeyMode::Off {
+            if fx.key == config::KeyMode::Color {
+                ui.horizontal(|ui| {
+                    field_label(ui, "Colour to remove");
+                    dirty |= ui.color_edit_button_srgb(&mut fx.key_color).changed();
+                });
+            }
+            dirty |= fx_slider(ui, "Remove", &format!("{:.0}%", fx.similarity / 0.3 * 100.0), &mut fx.similarity, 0.01..=0.3);
+            dirty |= fx_slider(ui, "Soft edge", &format!("{:.0}%", fx.smoothness / 0.3 * 100.0), &mut fx.smoothness, 0.005..=0.3);
+            if fx.key != config::KeyMode::Color {
+                dirty |= switch_row(ui, "Take the colour cast off edges", &mut fx.spill, true);
+            }
+            ui.label(RichText::new("Light the screen evenly. With the frame set to None you float over the game.").size(12.0).color(DIM));
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            field_label(ui, "Colour correction");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                let plain = fx.brightness.abs() < 0.005 && (fx.contrast - 1.0).abs() < 0.005 && (fx.saturation - 1.0).abs() < 0.005;
+                if !plain && link_button(ui, "Reset").clicked() {
+                    (fx.brightness, fx.contrast, fx.saturation) = (0.0, 1.0, 1.0);
+                    dirty = true;
+                }
+            });
+        });
+        dirty |= fx_slider(ui, "Brightness", &format!("{:+.0}", fx.brightness * 200.0), &mut fx.brightness, -0.5..=0.5);
+        dirty |= fx_slider(ui, "Contrast", &format!("{:.0}%", fx.contrast * 100.0), &mut fx.contrast, 0.5..=2.0);
+        dirty |= fx_slider(ui, "Saturation", &format!("{:.0}%", fx.saturation * 100.0), &mut fx.saturation, 0.0..=2.0);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            field_label(ui, "Look (LUT)");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                if !fx.lut.is_empty() && link_button(ui, "Remove").clicked() {
+                    fx.lut.clear();
+                    dirty = true;
+                }
+                if link_button(ui, "Choose .cube…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("LUT", &["cube"]).set_title("Choose a colour look").pick_file() {
+                        fx.lut = p.to_string_lossy().into_owned();
+                        dirty = true;
+                    }
+                }
+            });
+        });
+        if fx.lut.is_empty() {
+            ui.label(RichText::new("Give your camera a colour look from a .cube file.").size(12.0).color(DIM));
+        } else {
+            let name = std::path::Path::new(&fx.lut).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            path_chip(ui, &name);
+            dirty |= fx_slider(ui, "Strength", &format!("{:.0}%", fx.lut_mix * 100.0), &mut fx.lut_mix, 0.0..=1.0);
+        }
+        if let Some(e) = self.studio.fx_error.clone().filter(|_| !self.cfg.camera.fx.lut.is_empty()) {
+            ui.label(RichText::new(e).size(12.0).color(RED_SOFT));
+        }
+        dirty
     }
 
     fn mic_panel(&mut self, ui: &mut egui::Ui) {

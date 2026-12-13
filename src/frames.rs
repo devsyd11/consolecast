@@ -737,7 +737,18 @@ pub fn compose(art: &Art, cam: Option<&CamFrame>, voice: f32, out: &mut Vec<u8>)
             }
             if c.contains(x, y) {
                 let mi = ((y - c.y) * c.w + (x - c.x)) as usize;
-                let m = art.mask[mi] as u32;
+                // The webcam's own alpha: see-through where a green screen
+                // was, and the frame's backing there goes too, so the game
+                // shows behind you.
+                let ca = cam.map_or(255, |f| f.rgba[mi * 4 + 3] as u32);
+                let mask = art.mask[mi] as u32;
+                if ca < 255 {
+                    let keep = 255 * 255 - mask * (255 - ca);
+                    for v in &mut p {
+                        *v = *v * keep / (255 * 255);
+                    }
+                }
+                let m = mask * ca / 255;
                 if m > 0 {
                     let src = match cam {
                         Some(f) => [

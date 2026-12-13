@@ -110,6 +110,10 @@ Settings → Privacy & Security → Local Network**.
   gamertag (and an optional second line) on a name plate. Put the camera in a
   corner at size S/M/L, or drag it anywhere on the preview and drag its corner
   to resize it.
+- **Green screen and colour.** Remove a green, blue or any other coloured
+  background behind you (with a frame of None you float over the game),
+  correct brightness, contrast and saturation, and give the camera a colour
+  look from a .cube LUT file.
 - **My PNG** uses your own frame: add a PNG with a see-through middle (or drop
   one on the window) and ConsoleCast fits your camera into the see-through
   part. Frames are kept in the `frames` folder next to `config.json`. On a
