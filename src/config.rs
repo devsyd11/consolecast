@@ -306,6 +306,7 @@ pub struct ChatSettings {
     pub on: bool,
     /// The Twitch channel whose chat is read (no login needed).
     pub twitch: String,
+    pub alerts: crate::chat::AlertFilter,
 }
 
 /// A saved setup: the parts of `Config` in `PROFILE_KEYS`, plus which
@@ -473,6 +474,8 @@ pub enum OverlayKind {
     Browser,
     /// The latest Twitch chat messages (see `chat`).
     Chat,
+    /// Subs, gifts, raids and bits from Twitch, one after another.
+    Alert,
 }
 
 /// One picture, line of text or clock over the game. Positions and sizes
@@ -507,6 +510,8 @@ pub struct OverlayItem {
     pub chat_w: f32,
     pub chat_lines: u32,
     pub fade_secs: u32,
+    /// Alert: seconds each one shows.
+    pub alert_secs: u32,
 }
 
 impl Default for OverlayItem {
@@ -530,6 +535,7 @@ impl Default for OverlayItem {
             chat_w: 0.28,
             chat_lines: 8,
             fade_secs: 0,
+            alert_secs: 6,
         }
     }
 }
@@ -542,6 +548,7 @@ impl OverlayItem {
             OverlayKind::Clock => "Clock".into(),
             OverlayKind::Image => Path::new(&self.path).file_name().and_then(|n| n.to_str()).unwrap_or("Picture").to_string(),
             OverlayKind::Chat => "Chat".into(),
+            OverlayKind::Alert => "Alerts".into(),
             OverlayKind::Browser => {
                 let u = self.url.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
                 if u.is_empty() { "Web page".into() } else { u.chars().take(28).collect() }
@@ -662,7 +669,7 @@ impl Scene {
     /// Has something that moves: a web page or chat (streams then take
     /// the layer more often).
     pub fn has_page(&self) -> bool {
-        self.overlays.iter().any(|o| matches!(o.kind, OverlayKind::Browser | OverlayKind::Chat))
+        self.overlays.iter().any(|o| matches!(o.kind, OverlayKind::Browser | OverlayKind::Chat | OverlayKind::Alert))
     }
 
     /// Something to draw on the overlay layer (a cover, or overlays).

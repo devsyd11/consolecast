@@ -1494,6 +1494,9 @@ impl ConsoleCastApp {
             })
             .collect();
         self.pages.sync(&pages);
+        if *self.chat_feed.filter.lock().unwrap() != self.cfg.chat.alerts {
+            *self.chat_feed.filter.lock().unwrap() = self.cfg.chat.alerts.clone();
+        }
         // Twitch chat follows its settings (a channel being typed, once
         // it stays put a moment).
         let want = crate::chat::clean_channel(&self.cfg.chat.twitch);
@@ -3919,6 +3922,21 @@ fn banner(ui: &mut egui::Ui, text: &str, error: bool) -> bool {
 
 // --------------------------------------------------------------------- icons
 
+/// Buttons that send a made-up alert of each kind (to place and check it).
+fn test_alert_buttons(ui: &mut egui::Ui, feed: &crate::chat::Feed) {
+    use crate::chat::EventKind;
+    for (label, kind, text) in [
+        ("Sub", EventKind::Resub(6), "Six months already!"),
+        ("Gift", EventKind::Gift(5), ""),
+        ("Raid", EventKind::Raid(42), ""),
+        ("Bits", EventKind::Bits(500), "Great play!"),
+    ] {
+        if link_button(ui, label).clicked() {
+            feed.event(kind, "TestViewer", text);
+        }
+    }
+}
+
 fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
     let s = Stroke::new(1.8, color);
     match icon {
@@ -5290,6 +5308,9 @@ impl ConsoleCastApp {
             if pill_button(ui, "Chat").clicked() {
                 add = Some(OverlayKind::Chat);
             }
+            if pill_button(ui, "Alerts").clicked() {
+                add = Some(OverlayKind::Alert);
+            }
         });
         if let Some(kind) = add {
             let id = self.cfg.scenes[ei].overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
@@ -5297,6 +5318,7 @@ impl ConsoleCastApp {
                 OverlayKind::Text => Some(OverlayItem { id, kind, text: "Your text here".into(), x: 0.5, y: 0.1, size: 0.05, ..Default::default() }),
                 OverlayKind::Clock => Some(OverlayItem { id, kind, x: 0.92, y: 0.06, size: 0.04, ..Default::default() }),
                 OverlayKind::Chat => Some(OverlayItem { id, kind, x: 0.17, y: 0.62, size: 0.024, ..Default::default() }),
+                OverlayKind::Alert => Some(OverlayItem { id, kind, x: 0.5, y: 0.2, size: 0.045, ..Default::default() }),
                 OverlayKind::Browser => Some(OverlayItem { id, kind, x: 0.5, y: 0.3, size: 0.5, page_w: 800, page_h: 600, plate: false, ..Default::default() }),
                 OverlayKind::Image => rfd::FileDialog::new()
                     .add_filter("Picture", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
@@ -5344,6 +5366,7 @@ impl ConsoleCastApp {
                             OverlayKind::Image => "PICTURE",
                             OverlayKind::Browser => "PAGE",
                             OverlayKind::Chat => "CHAT",
+                            OverlayKind::Alert => "ALERT",
                         };
                         ui.label(RichText::new(kind).size(10.0).strong().color(MUTED));
                         if ui.add(egui::Label::new(RichText::new(o.name()).size(13.0).color(TEXT)).truncate().sense(Sense::click())).clicked() {
@@ -5423,6 +5446,20 @@ impl ConsoleCastApp {
                     open_chat = true;
                 }
             }
+            if o.kind == OverlayKind::Alert {
+                ui.label(RichText::new(&chat_status.0).size(12.0).color(chat_status.1));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Each shows for").size(12.0).color(LABEL));
+                    dirty |= ui.add(egui::DragValue::new(&mut o.alert_secs).range(2..=60).suffix(" s")).changed();
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Try one:").size(12.0).color(LABEL));
+                    test_alert_buttons(ui, &self.chat_feed);
+                });
+                if link_button(ui, "Which alerts show…").clicked() {
+                    open_chat = true;
+                }
+            }
             if o.kind == OverlayKind::Image {
                 field_label(ui, "Picture");
                 ui.horizontal(|ui| {
@@ -5446,7 +5483,7 @@ impl ConsoleCastApp {
                 });
             });
             ui.spacing_mut().slider_width = w;
-            let range = if matches!(o.kind, OverlayKind::Image | OverlayKind::Browser) { 0.04..=1.0 } else if o.kind == OverlayKind::Chat { 0.012..=0.06 } else { 0.02..=0.2 };
+            let range = if matches!(o.kind, OverlayKind::Image | OverlayKind::Browser) { 0.04..=1.0 } else if o.kind == OverlayKind::Chat { 0.012..=0.06 } else if o.kind == OverlayKind::Alert { 0.02..=0.1 } else { 0.02..=0.2 };
             dirty |= ui.add(egui::Slider::new(&mut o.size, range).show_value(false)).changed();
             if !matches!(o.kind, OverlayKind::Image | OverlayKind::Browser) {
                 field_label(ui, "Colour");
@@ -5464,7 +5501,9 @@ impl ConsoleCastApp {
                         }
                     }
                 });
-                dirty |= switch_row(ui, "Dark backing", &mut o.plate, true);
+                if o.kind != OverlayKind::Alert {
+                    dirty |= switch_row(ui, "Dark backing", &mut o.plate, true);
+                }
             }
             if o.kind == OverlayKind::Clock {
                 dirty |= switch_row(ui, "24-hour clock", &mut o.clock_24h, true);
@@ -5663,22 +5702,53 @@ impl ConsoleCastApp {
         ui.label(RichText::new("No login needed: Twitch lets anyone read a channel's chat. Moderators' removals are followed.").size(12.0).color(DIM));
         ui.add_space(10.0);
         field_label(ui, "On stream");
-        let has = self.cfg.scenes.iter().any(|s| s.overlays.iter().any(|o| o.kind == OverlayKind::Chat));
         let program = self.cfg.program().name.clone();
-        if ui.add(egui::Button::new(RichText::new(format!("Add chat to {program}")).size(13.0).color(LABEL)).stroke(Stroke::new(1.0, FIELD_BORDER)).corner_radius(8)).clicked() {
+        let mut add = None;
+        ui.horizontal_wrapped(|ui| {
+            for (kind, what) in [(OverlayKind::Chat, "chat"), (OverlayKind::Alert, "alerts")] {
+                if ui.add(egui::Button::new(RichText::new(format!("Add {what} to {program}")).size(13.0).color(LABEL)).stroke(Stroke::new(1.0, FIELD_BORDER)).corner_radius(8)).clicked() {
+                    add = Some(kind);
+                }
+            }
+        });
+        if let Some(kind) = add {
             let ei = self.cfg.scenes.iter().position(|s| s.id == self.cfg.scene).unwrap_or(0);
             let sc = &mut self.cfg.scenes[ei];
             let id = sc.overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
-            sc.overlays.push(OverlayItem { id, kind: OverlayKind::Chat, x: 0.17, y: 0.62, size: 0.024, ..Default::default() });
+            let (x, y, size) = if kind == OverlayKind::Chat { (0.17, 0.62, 0.024) } else { (0.5, 0.2, 0.045) };
+            sc.overlays.push(OverlayItem { id, kind, x, y, size, ..Default::default() });
             self.scene_edit = sc.id;
             self.overlay_sel = Some(id);
             self.screen = Screen::Overlays;
             dirty = true;
         }
-        if has {
-            ui.label(RichText::new("Chat is in a scene already: move and size it under Scenes.").size(12.0).color(DIM));
-        }
         ui.label(RichText::new("For YouTube, Kick or Facebook chat, add their chat popout (or a Streamlabs chat box) as a web page in Scenes.").size(12.0).color(DIM));
+
+        ui.add_space(14.0);
+        ui.label(RichText::new("Alerts").font(heading(18.0)).color(TEXT));
+        let f = &mut self.cfg.chat.alerts;
+        dirty |= switch_row(ui, "New and returning subs", &mut f.subs, true);
+        dirty |= switch_row(ui, "Gifted subs", &mut f.gifts, true);
+        dirty |= switch_row(ui, "Raids", &mut f.raids, true);
+        dirty |= switch_row(ui, "Bits", &mut f.bits, true);
+        if f.bits {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Only from").size(12.0).color(LABEL));
+                dirty |= ui.add(egui::DragValue::new(&mut f.min_bits).range(1..=100_000).suffix(" bits")).changed();
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Try one:").size(12.0).color(LABEL));
+            test_alert_buttons(ui, &self.chat_feed);
+        });
+        ui.label(RichText::new("They show in the Alerts overlay of your scenes, one after another. For follows and donations, add a Streamlabs or StreamElements alert box as a web page.").size(12.0).color(DIM));
+        let recent: Vec<String> = self.chat_feed.events.lock().unwrap().iter().rev().take(8).map(|e| e.headline()).collect();
+        if !recent.is_empty() {
+            field_label(ui, "Recent");
+            for r in recent {
+                ui.label(RichText::new(r).size(12.0).color(LABEL));
+            }
+        }
         if dirty {
             self.settings_dirty = true;
         }

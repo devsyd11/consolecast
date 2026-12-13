@@ -6,16 +6,16 @@
 
 use crate::config::{Cover, OverlayItem, OverlayKind, Scene};
 use crate::browser::Frames;
-use crate::chat::Feed;
+use crate::chat::{ChatEvent, EventKind, Feed};
 use crate::streamer::{Layer, Sprite, SpriteSlot};
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The layer's size: overlays are placed on a 1080p picture and scaled with
 /// the stream.
@@ -91,6 +91,14 @@ impl Overlays {
                     let clock = if items.iter().any(|i| i.visible && i.kind == OverlayKind::Clock) { clock_key() } else { String::new() };
                     let shows = |k: OverlayKind| !hidden && items.iter().any(|i| i.visible && i.kind == k);
                     let mut page_v = if shows(OverlayKind::Browser) { pages.version() } else { 0 };
+                    if shows(OverlayKind::Alert) {
+                        // New events, and smooth moves while one shows.
+                        page_v = page_v.wrapping_add(chat.version() << 24);
+                        if cache.alert.busy() {
+                            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                            page_v = page_v.wrapping_add((ms / 40) << 34);
+                        }
+                    }
                     if shows(OverlayKind::Chat) {
                         // New messages, and (when they fade) once a second.
                         page_v = page_v.wrapping_add(chat.version() << 20);
@@ -166,6 +174,47 @@ pub struct Img {
 struct Cache {
     images: HashMap<(String, u32), Option<Arc<Img>>>,
     texts: HashMap<(String, u32, [u8; 3]), Option<Arc<Img>>>,
+    alert: AlertState,
+}
+
+/// Alerts waiting, and the one on screen.
+#[derive(Default)]
+struct AlertState {
+    /// The last event taken (None until the first look: older ones are
+    /// skipped).
+    seen: Option<u64>,
+    queue: VecDeque<ChatEvent>,
+    now: Option<(ChatEvent, Instant)>,
+}
+
+impl AlertState {
+    fn busy(&self) -> bool {
+        self.now.is_some() || !self.queue.is_empty()
+    }
+
+    /// Takes new events and moves on: the one to draw and how far in it is.
+    fn step(&mut self, feed: &Feed, secs: u32) -> Option<(ChatEvent, f32)> {
+        let seen = *self.seen.get_or_insert_with(|| feed.last_event());
+        let filter = feed.filter.lock().unwrap().clone();
+        for e in feed.events_after(seen) {
+            self.seen = Some(e.n.max(self.seen.unwrap_or(0)));
+            if filter.allows(&e.kind) {
+                self.queue.push_back(e);
+            }
+        }
+        let secs = secs.clamp(2, 60) as f32;
+        if self.now.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() >= secs) {
+            self.now = None;
+        }
+        if self.now.is_none() {
+            // A long-waiting one (overlays were hidden, say) is let go.
+            while self.queue.front().is_some_and(|e| e.at.elapsed() > Duration::from_secs(60)) {
+                self.queue.pop_front();
+            }
+            self.now = self.queue.pop_front().map(|e| (e, Instant::now()));
+        }
+        self.now.as_ref().map(|(e, t)| (e.clone(), t.elapsed().as_secs_f32() / secs))
+    }
 }
 
 /// Draws the visible overlays; returns the layer and where each one went.
@@ -224,13 +273,17 @@ fn render(
             boxes.push((it.id, draw_chat(&mut out, it, chat, cache)));
             continue;
         }
+        if it.kind == OverlayKind::Alert {
+            boxes.push((it.id, draw_alert(&mut out, it, chat, cache)));
+            continue;
+        }
         let px = (it.size.clamp(0.01, 1.0) * ch as f32).round().max(8.0) as u32;
         let img = match it.kind {
             OverlayKind::Image => {
                 let (Some(ff), false) = (ffmpeg, it.path.is_empty()) else { continue };
                 cache.images.entry((it.path.clone(), px)).or_insert_with(|| load_image(ff, &it.path, px).map(Arc::new)).clone()
             }
-            OverlayKind::Browser | OverlayKind::Chat => continue,
+            OverlayKind::Browser | OverlayKind::Chat | OverlayKind::Alert => continue,
             OverlayKind::Text | OverlayKind::Clock => {
                 let text = if it.kind == OverlayKind::Clock { clock_text(it.clock_24h, it.clock_seconds) } else { it.text.trim().to_string() };
                 if text.is_empty() {
@@ -314,6 +367,54 @@ fn draw_chat(out: &mut [u8], it: &OverlayItem, chat: &Feed, cache: &mut Cache) -
     [x0 as f32, y0 as f32, bw as f32, bh as f32]
 }
 
+/// The alert card: a coloured bar, the headline, and what they said. It
+/// rises and fades in, then fades out. Returns where it goes (also when
+/// nothing shows, so it can be placed).
+fn draw_alert(out: &mut [u8], it: &OverlayItem, feed: &Feed, cache: &mut Cache) -> [f32; 4] {
+    let (cw, ch) = (CANVAS.0 as f32, CANVAS.1 as f32);
+    let px = (it.size.clamp(0.015, 0.15) * ch).round().max(10.0) as u32;
+    let small = ((px as f32) * 0.55).round().max(8.0) as u32;
+    let pad = (px as f32 * 0.7) as i32;
+    let bar = (px as f32 * 0.16).max(3.0) as i32;
+    let rest_w = (cw * 0.26).max(px as f32 * 8.0);
+    let rest_h = (px as f32 * 1.3 + small as f32 * 1.4 + pad as f32 * 2.0) as i32 + bar;
+    let rest = [it.x * cw - rest_w / 2.0, it.y * ch - rest_h as f32 / 2.0, rest_w, rest_h as f32];
+    let Some((e, f)) = cache.alert.step(feed, it.alert_secs) else { return rest };
+    let secs = it.alert_secs.clamp(2, 60) as f32;
+    let t = f * secs;
+    let ease = |x: f32| 1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3);
+    let a = ease(t / 0.45).min(ease((secs - t) / 0.5));
+    if a <= 0.01 {
+        return rest;
+    }
+    let accent = match e.kind {
+        EventKind::Sub | EventKind::Resub(_) => [0x91, 0x46, 0xFF],
+        EventKind::Gift(_) => [0xF4, 0x72, 0xB6],
+        EventKind::Raid(_) => [0xFF, 0x9F, 0x1C],
+        EventKind::Bits(_) => [0x2D, 0xD4, 0xBF],
+    };
+    let head = cached_text(cache, &e.headline(), px, it.color);
+    let said: String = e.text.chars().take(90).collect();
+    let msg = cached_text(cache, &said, small, [0xD4, 0xD4, 0xD8]);
+    let inner = head.as_ref().map_or(0, |i| i.w).max(msg.as_ref().map_or(0, |i| i.w)) as f32;
+    let w = (inner + pad as f32 * 2.0).max(rest_w).min(cw * 0.95) as i32;
+    let h = pad * 2 + bar + head.as_ref().map_or(0, |i| i.h as i32) + msg.as_ref().map_or(0, |i| i.h as i32 + pad / 3);
+    let rise = ((1.0 - ease(t / 0.45)) * px as f32 * 1.2) as i32;
+    let x0 = (it.x * cw).round() as i32 - w / 2;
+    let y0 = (it.y * ch).round() as i32 - h / 2 + rise;
+    rounded(out, x0, y0, w as u32, h as u32, pad as f32 * 0.7, [0x0E, 0x0E, 0x12], 0.86 * a);
+    rounded(out, x0, y0, w as u32, bar as u32, bar as f32 * 0.5, accent, a);
+    let mut y = y0 + bar + pad;
+    if let Some(img) = &head {
+        blit_a(out, img, x0 + (w - img.w as i32) / 2, y, a);
+        y += img.h as i32 + pad / 3;
+    }
+    if let Some(img) = &msg {
+        blit_a(out, img, x0 + (w - img.w as i32) / 2, y, a);
+    }
+    [x0 as f32, y0 as f32, w as f32, h as f32]
+}
+
 fn cached_text(cache: &mut Cache, text: &str, px: u32, color: [u8; 3]) -> Option<Arc<Img>> {
     if text.trim().is_empty() {
         return None;
@@ -342,6 +443,11 @@ fn text_width(text: &str, px: u32) -> f32 {
 
 /// "Over" for straight alpha: `src` at (x, y) onto the canvas.
 fn blit(out: &mut [u8], src: &Img, x: i32, y: i32) {
+    blit_a(out, src, x, y, 1.0)
+}
+
+/// `blit`, `a` see-through (1 = solid).
+fn blit_a(out: &mut [u8], src: &Img, x: i32, y: i32, a: f32) {
     let (cw, ch) = (CANVAS.0 as i32, CANVAS.1 as i32);
     for sy in 0..src.h as i32 {
         let dy = y + sy;
@@ -354,7 +460,7 @@ fn blit(out: &mut [u8], src: &Img, x: i32, y: i32) {
                 continue;
             }
             let s = ((sy as u32 * src.w + sx as u32) * 4) as usize;
-            let sa = src.rgba[s + 3] as f32 / 255.0;
+            let sa = src.rgba[s + 3] as f32 / 255.0 * a;
             if sa <= 0.0 {
                 continue;
             }
@@ -379,6 +485,11 @@ fn put(out: &mut [u8], d: usize, c: [u8; 3], sa: f32) {
 
 /// A dark rounded plate behind text, so it reads on any game.
 fn plate(out: &mut [u8], x: i32, y: i32, w: u32, h: u32, r: f32) {
+    rounded(out, x, y, w, h, r, [0x0A, 0x0A, 0x0B], 0.62)
+}
+
+/// A rounded box of `color`, `alpha` solid.
+fn rounded(out: &mut [u8], x: i32, y: i32, w: u32, h: u32, r: f32, color: [u8; 3], alpha: f32) {
     let (cw, ch) = (CANVAS.0 as i32, CANVAS.1 as i32);
     let r = r.min(h as f32 / 2.0);
     for py in 0..h as i32 {
@@ -395,9 +506,9 @@ fn plate(out: &mut [u8], x: i32, y: i32, w: u32, h: u32, r: f32) {
             let qx = (px as f32 + 0.5 - w as f32 / 2.0).abs() - (w as f32 / 2.0 - r);
             let qy = (py as f32 + 0.5 - h as f32 / 2.0).abs() - (h as f32 / 2.0 - r);
             let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() - r;
-            let a = (0.5 - d).clamp(0.0, 1.0) * 0.62;
+            let a = (0.5 - d).clamp(0.0, 1.0) * alpha;
             if a > 0.0 {
-                put(out, ((dy * cw + dx) * 4) as usize, [0x0A, 0x0A, 0x0B], a);
+                put(out, ((dy * cw + dx) * 4) as usize, color, a);
             }
         }
     }
@@ -572,6 +683,42 @@ fn clock_key() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alerts_show_one_after_another() {
+        let feed = Feed::default();
+        feed.event(EventKind::Sub, "Before", "");
+        let mut st = AlertState::default();
+        assert!(st.step(&feed, 2).is_none(), "events from before are skipped");
+        *feed.filter.lock().unwrap() = crate::chat::AlertFilter { min_bits: 100, ..Default::default() };
+        feed.event(EventKind::Bits(10), "Small", "");
+        feed.event(EventKind::Raid(5), "First", "");
+        feed.event(EventKind::Gift(3), "Second", "");
+        let (e, f) = st.step(&feed, 2).unwrap();
+        assert_eq!((e.name.as_str(), f < 0.1), ("First", true), "the small cheer is left out");
+        assert_eq!(st.queue.len(), 1);
+        // Its time is up: the next one comes.
+        st.now.as_mut().unwrap().1 -= Duration::from_secs(3);
+        assert_eq!(st.step(&feed, 2).unwrap().0.name, "Second");
+        st.now.as_mut().unwrap().1 -= Duration::from_secs(3);
+        assert!(st.step(&feed, 2).is_none() && !st.busy());
+
+        // Drawn: a card mid-way through shows; the box is there either way.
+        let it = OverlayItem { id: 1, kind: OverlayKind::Alert, x: 0.5, y: 0.2, size: 0.045, ..Default::default() };
+        let mut cache = Cache::default();
+        let (rgba, boxes) = render(&[it.clone()], false, &Backdrop::None, None, &mut cache, &|_| None, &feed);
+        assert!(rgba.chunks(4).all(|p| p[3] == 0) && boxes[0].1[2] > 100.0);
+        feed.event(EventKind::Resub(3), "Ann", "hi");
+        render(&[it.clone()], false, &Backdrop::None, None, &mut cache, &|_| None, &feed);
+        cache.alert.now.as_mut().unwrap().1 -= Duration::from_secs(2);
+        let (rgba, boxes) = render(&[it], false, &Backdrop::None, None, &mut cache, &|_| None, &feed);
+        let b = boxes[0].1;
+        let at = |x: f32, y: f32| rgba[((y as usize) * CANVAS.0 as usize + x as usize) * 4 + 3];
+        assert!(at(b[0] + b[2] / 2.0, b[1] + b[3] / 2.0) > 150, "the card is drawn, {b:?}");
+        // The purple bar of a sub on top.
+        let top = ((b[1] as usize + 1) * CANVAS.0 as usize + (b[0] + b[2] / 2.0) as usize) * 4;
+        assert!(rgba[top + 2] > 200 && rgba[top + 1] < 120, "{:?}", &rgba[top..top + 4]);
+    }
 
     #[test]
     fn chat_box_shows_whole_latest_messages() {

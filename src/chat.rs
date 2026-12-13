@@ -71,9 +71,40 @@ pub enum Status {
     Retrying(String),
 }
 
+/// Which events become alerts on stream.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AlertFilter {
+    pub subs: bool,
+    pub gifts: bool,
+    pub raids: bool,
+    pub bits: bool,
+    /// Cheers below this many bits get no alert.
+    pub min_bits: u32,
+}
+
+impl Default for AlertFilter {
+    fn default() -> Self {
+        AlertFilter { subs: true, gifts: true, raids: true, bits: true, min_bits: 1 }
+    }
+}
+
+impl AlertFilter {
+    pub fn allows(&self, k: &EventKind) -> bool {
+        match *k {
+            EventKind::Sub | EventKind::Resub(_) => self.subs,
+            EventKind::Gift(_) => self.gifts,
+            EventKind::Raid(_) => self.raids,
+            EventKind::Bits(b) => self.bits && b >= self.min_bits,
+        }
+    }
+}
+
 /// What the chat connection hands to the app and the overlay layer.
 #[derive(Default)]
 pub struct Feed {
+    /// Set by the app from its settings.
+    pub filter: Mutex<AlertFilter>,
     pub messages: Mutex<VecDeque<ChatMsg>>,
     pub events: Mutex<VecDeque<ChatEvent>>,
     pub status: Mutex<Status>,
@@ -124,6 +155,15 @@ impl Feed {
     }
 
     /// The latest `n` messages, oldest first.
+    /// Events after number `n`.
+    pub fn events_after(&self, n: u64) -> Vec<ChatEvent> {
+        self.events.lock().unwrap().iter().filter(|e| e.n > n).cloned().collect()
+    }
+
+    pub fn last_event(&self) -> u64 {
+        self.next_event.load(Ordering::Relaxed)
+    }
+
     pub fn latest(&self, n: usize) -> Vec<ChatMsg> {
         let l = self.messages.lock().unwrap();
         l.iter().skip(l.len().saturating_sub(n)).cloned().collect()
@@ -251,7 +291,15 @@ fn handle_message(m: &Irc, feed: &Feed) {
         text = t.trim_end_matches('\u{1}').to_string();
     }
     if let Some(b) = m.tags.get("bits").and_then(|b| b.parse::<u32>().ok()) {
-        feed.event(EventKind::Bits(b), &name, &text);
+        // Without the cheer words ("Cheer100", "Kappa50"…).
+        let said: Vec<&str> = text
+            .split_whitespace()
+            .filter(|w| {
+                let d = w.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+                !(d.len() < w.len() && !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+            })
+            .collect();
+        feed.event(EventKind::Bits(b), &name, &said.join(" "));
     }
     let color = m.tags.get("color").and_then(|c| hex_color(c)).unwrap_or_else(|| name_color(&user));
     feed.push(ChatMsg { id: m.tags.get("id").cloned().unwrap_or_default(), user, name, color, text, at: Instant::now() });
@@ -392,6 +440,7 @@ mod tests {
         let ev: Vec<String> = f.events.lock().unwrap().iter().map(|e| e.headline()).collect();
         assert_eq!(ev, ["Rich cheered 100 bits!", "Ann subscribed for 5 months!", "Gifty gifted 10 subs!", "Raider is raiding with 42 viewers!"]);
         assert_eq!(f.events.lock().unwrap()[1].text, "love it");
+        assert_eq!(f.events.lock().unwrap()[0].text, "gg", "cheer words are left out");
         let f2 = feed_lines(&["@display-name=X;id=b :x!x@x PRIVMSG #c :spam", "@ban-duration=600 :tmi.twitch.tv CLEARCHAT #c :x"]);
         assert!(f2.latest(5).is_empty(), "a timed-out person's messages go");
         assert_eq!(clean_channel("https://www.twitch.tv/Some_Streamer/"), "some_streamer");

@@ -150,6 +150,9 @@ delete your own. Each scene has:
 - Twitch chat: type your channel under Chat and alerts to read your chat
   there (no login needed), and add a Chat overlay to show the latest messages
   on stream. Messages that moderators remove disappear from it too.
+- Alerts: add an Alerts overlay and new subs, gifted subs, raids and bits from
+  your Twitch chat pop up on stream, one after another. Pick which ones under
+  Chat and alerts, and try each with its test button.
 - What's behind them: the game, or a colour or picture that hides it.
 - Whether the camera shows and whether viewers hear the game.
 - An optional hotkey that switches to it from any app.
