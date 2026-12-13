@@ -524,6 +524,15 @@ pub struct ConsoleCastApp {
     overlays: Overlays,
     overlay_texture: Option<egui::TextureHandle>,
     overlay_seq: u64,
+    /// The scene looked at and changed on the Scenes screen. In studio
+    /// mode it can differ from the one on the stream (`cfg.scene`).
+    scene_edit: u64,
+    /// Draws `scene_edit` while it isn't the one on the stream.
+    editor: Option<Overlays>,
+    editor_texture: Option<egui::TextureHandle>,
+    editor_seq: u64,
+    /// A scene's name being changed.
+    scene_rename: Option<u64>,
     /// The overlay picked on the Overlays screen.
     overlay_sel: Option<u64>,
     /// The overlay being dragged on the preview.
@@ -631,6 +640,11 @@ impl ConsoleCastApp {
             overlays,
             overlay_texture: None,
             overlay_seq: 0,
+            scene_edit: 0,
+            editor: None,
+            editor_texture: None,
+            editor_seq: 0,
+            scene_rename: None,
             overlay_sel: None,
             overlay_drag: None,
             cam_drag: None,
@@ -802,7 +816,31 @@ impl ConsoleCastApp {
     /// The overlay layer for a stream or recording started now (none while
     /// there are no overlays, so they cost nothing).
     fn gfx_layer(&self) -> Option<streamer::Layer> {
-        (!self.cfg.overlays.is_empty()).then(|| self.overlays.layer())
+        self.cfg.scenes.iter().any(|s| s.has_layer()).then(|| self.overlays.layer())
+    }
+
+    /// The scene being changed on the Scenes screen.
+    fn edit_index(&self) -> usize {
+        self.cfg.scenes.iter().position(|s| s.id == self.scene_edit).unwrap_or_else(|| self.cfg.scenes.iter().position(|s| s.id == self.cfg.scene).unwrap_or(0))
+    }
+
+    /// The scene changed on the Scenes screen isn't the one on the stream.
+    fn editing_other(&self) -> bool {
+        self.cfg.scenes[self.edit_index()].id != self.cfg.scene
+    }
+
+    /// Puts a scene on the stream.
+    fn switch_scene(&mut self, id: u64) {
+        if self.cfg.scene == id || !self.cfg.scenes.iter().any(|s| s.id == id) {
+            return;
+        }
+        self.cfg.scene = id;
+        if !self.cfg.studio_mode {
+            self.scene_edit = id;
+        }
+        let name = self.cfg.program().name.clone();
+        self.hub.push_log(format!("Scene: {name}"));
+        self.settings_dirty = true;
     }
 
     /// Encoding for a stream (H.264, which every platform takes).
@@ -959,6 +997,7 @@ impl ConsoleCastApp {
                 self.cfg.overlays_hidden = !self.cfg.overlays_hidden;
                 self.save();
             }
+            HotkeyAction::Scene(id) => self.switch_scene(id),
         }
     }
 
@@ -976,7 +1015,7 @@ impl ConsoleCastApp {
         }
         self.stop_outputs();
         self.live_cam = self.cfg.camera.enabled;
-        self.live_gfx = !self.cfg.overlays.is_empty();
+        self.live_gfx = self.cfg.scenes.iter().any(|s| s.has_layer());
         let mut started = Vec::new();
         let mut failed = Vec::new();
         for dest in chosen {
@@ -1371,11 +1410,29 @@ impl ConsoleCastApp {
         }
 
         // Hotkeys and overlays follow the settings.
-        self.hotkeys.set(&self.cfg.hotkeys);
+        self.hotkeys.set(&self.cfg.all_hotkeys());
         for a in self.hotkeys.take_fired() {
             self.hotkey(a);
         }
-        self.overlays.set(&self.cfg.overlays, self.cfg.overlays_hidden, self.ffmpeg.as_deref());
+        self.overlays.show(self.cfg.program(), self.cfg.overlays_hidden, self.ffmpeg.as_deref());
+        if self.editing_other() && self.screen == Screen::Overlays {
+            let ei = self.edit_index();
+            let ed = self.editor.get_or_insert_with(|| Overlays::start(ctx.clone()));
+            ed.show(&self.cfg.scenes[ei], self.cfg.overlays_hidden, self.ffmpeg.as_deref());
+            let sp = ed.sprite.lock().unwrap();
+            if sp.seq != self.editor_seq && sp.w > 0 && sp.rgba.len() == (sp.w * sp.h * 4) as usize {
+                self.editor_seq = sp.seq;
+                let img = egui::ColorImage::from_rgba_unmultiplied([sp.w as usize, sp.h as usize], &sp.rgba);
+                match &mut self.editor_texture {
+                    Some(t) => t.set(img, PREVIEW_TEXTURE),
+                    None => self.editor_texture = Some(ctx.load_texture("scene-editor", img, PREVIEW_TEXTURE)),
+                }
+            }
+        } else if self.editor.is_some() && !self.editing_other() {
+            self.editor = None;
+            self.editor_texture = None;
+            self.editor_seq = 0;
+        }
         if matches!(self.screen, Screen::Main | Screen::Studio | Screen::Overlays) {
             let sp = self.overlays.sprite.lock().unwrap();
             if sp.seq != self.overlay_seq && sp.w > 0 && sp.rgba.len() == (sp.w * sp.h * 4) as usize {
@@ -1425,7 +1482,14 @@ impl ConsoleCastApp {
         }
 
         // Webcam and mic follow the settings; the framed webcam → texture.
-        self.studio.sync(self.ffmpeg.as_ref(), &self.cfg.camera, &self.cfg.mic, &self.cfg.audio_sources);
+        // The scene on the stream can hide the camera and mute the game.
+        let program = self.cfg.program();
+        self.studio.cam_hidden.store(!program.camera, std::sync::atomic::Ordering::Relaxed);
+        let mut mic = self.cfg.mic.clone();
+        if !program.game_audio {
+            mic.game_volume = 0.0;
+        }
+        self.studio.sync(self.ffmpeg.as_ref(), &self.cfg.camera, &mic, &self.cfg.audio_sources);
         let shows_cam = self.cfg.camera.enabled && matches!(self.screen, Screen::Main | Screen::Studio);
         if shows_cam {
             let sp = self.studio.sprite.lock().unwrap();
@@ -1563,7 +1627,7 @@ impl ConsoleCastApp {
         let items = [
             (Icon::Stream, "Stream", self.screen == Screen::Main),
             (Icon::Camera, "Camera & mic", self.screen == Screen::Studio),
-            (Icon::Layers, "Overlays", self.screen == Screen::Overlays),
+            (Icon::Layers, "Scenes", self.screen == Screen::Overlays),
             (Icon::Globe, "Destinations", self.screen == Screen::Destinations),
             (Icon::Gamepad, "Consoles", matches!(self.screen, Screen::Consoles | Screen::Pairing)),
             (Icon::Gear, "Settings", self.screen == Screen::Settings),
@@ -1693,11 +1757,13 @@ impl ConsoleCastApp {
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::LEFT)));
         // 16:9 at full width, unless that would push the cards below off
         // the window (a maximized window is wider than it is tall).
-        let below = if self.live { 112.0 } else { 108.0 };
+        let below = if self.live { 112.0 } else { 108.0 } + 52.0;
         let max_h = (left.height() - 16.0 - below).max(180.0);
         let preview_h = (left.width() * 9.0 / 16.0).min(max_h);
         self.preview_area(&mut lui, left.width(), preview_h);
-        lui.add_space(16.0);
+        lui.add_space(12.0);
+        self.scene_strip(&mut lui, false);
+        lui.add_space(14.0);
         if self.live {
             self.bitrate_chart(&mut lui);
         } else {
@@ -1779,9 +1845,11 @@ impl ConsoleCastApp {
                 .corner_radius(if full { radius as u8 } else { 0 })
                 .paint_at(ui, pic);
             if !self.live || self.live_gfx {
-                self.paint_overlays(ui, pic);
+                self.paint_overlays(ui, pic, false);
             }
-            self.paint_camera(ui, pic);
+            if self.cfg.program().camera {
+                self.paint_camera(ui, pic);
+            }
         } else {
             let waking = self.waking.as_ref().map(|w| (self.cfg.consoles.get(w.console).map(|c| c.label().to_string()).unwrap_or_default(), w.since.elapsed().as_secs()));
             let (wake_title, wake_sub) = match &waking {
@@ -1836,10 +1904,22 @@ impl ConsoleCastApp {
     }
 
     /// The overlays over a 16:9 picture.
-    fn paint_overlays(&self, ui: &egui::Ui, pic: Rect) {
-        if let (Some(t), false) = (&self.overlay_texture, self.cfg.overlays.is_empty()) {
+    /// `editing`: the scene being changed on the Scenes screen, rather than
+    /// the one on the stream.
+    fn paint_overlays(&self, ui: &egui::Ui, pic: Rect, editing: bool) {
+        let (tex, scene) = if editing && self.editing_other() {
+            (&self.editor_texture, &self.cfg.scenes[self.edit_index()])
+        } else {
+            (&self.overlay_texture, self.cfg.program())
+        };
+        if let (Some(t), true) = (tex, scene.has_layer()) {
             egui::Image::new((t.id(), pic.size())).paint_at(ui, pic);
         }
+    }
+
+    /// The scene a preview shows (see `paint_overlays`).
+    fn shown_scene(&self, editing: bool) -> &config::Scene {
+        if editing { &self.cfg.scenes[self.edit_index()] } else { self.cfg.program() }
     }
 
     /// Record / replay buttons for the Stream screen's header (laid out
@@ -4142,8 +4222,11 @@ impl ConsoleCastApp {
                 painter.text(k(0.5, 0.3), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), MUTED);
             }
         }
-        self.paint_overlays(ui, pic);
-        self.paint_camera(ui, pic);
+        self.paint_overlays(ui, pic, edit_overlays);
+        // The Camera & mic screen always shows the camera, to place it.
+        if !edit_overlays || self.shown_scene(true).camera {
+            self.paint_camera(ui, pic);
+        }
         if edit_overlays {
             self.edit_overlays_on(ui, &resp, pic);
         } else {
@@ -4714,8 +4797,9 @@ const OVERLAY_COLORS: [[u8; 3]; 6] = [[0xF4, 0xF4, 0xF5], [0xC5, 0xF0, 0x4A], [0
 
 impl ConsoleCastApp {
     fn overlays_screen(&mut self, ui: &mut egui::Ui) {
-        let n = self.cfg.overlays.len();
-        let shown = self.cfg.overlays.iter().filter(|o| o.visible).count();
+        let ei = self.edit_index();
+        let n = self.cfg.scenes[ei].overlays.len();
+        let shown = self.cfg.scenes[ei].overlays.iter().filter(|o| o.visible).count();
         let (status, dot) = if n == 0 {
             ("No overlays yet".to_string(), DIM)
         } else if self.cfg.overlays_hidden {
@@ -4723,7 +4807,8 @@ impl ConsoleCastApp {
         } else {
             (format!("{shown} of {n} showing"), OK_GREEN)
         };
-        self.header(ui, "Overlays", "Pictures, text and a clock over your game", |ui| status_pill(ui, &status, dot, PANEL));
+        self.capture_keys(ui.ctx());
+        self.header(ui, "Scenes", "What viewers see: your game with overlays, or a cover like Starting soon", |ui| status_pill(ui, &status, dot, PANEL));
         ui.add_space(20.0);
         if let Some(err) = self.error.clone() {
             if banner(ui, &err, true) {
@@ -4733,9 +4818,9 @@ impl ConsoleCastApp {
         }
         if self.live {
             let text = if self.live_gfx || n == 0 {
-                "You're live. Changes to overlays show on the stream right away."
+                "You're live. Changes to scenes show on the stream right away."
             } else {
-                "You're live. Overlays join the stream next time you go live (recordings started now include them)."
+                "You're live. Scene covers and overlays join the stream next time you go live (recordings started now include them)."
             };
             banner(ui, text, false);
             ui.add_space(12.0);
@@ -4745,10 +4830,17 @@ impl ConsoleCastApp {
         let left = Rect::from_min_max(avail.min, Pos2::new(avail.right() - ASIDE_W - 20.0, avail.bottom()));
         let right = Rect::from_min_max(Pos2::new(avail.right() - ASIDE_W, avail.top()), avail.max);
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::LEFT)));
-        let h = (left.width() * 9.0 / 16.0).min((left.height() - 60.0).max(180.0));
+        self.scene_strip(&mut lui, true);
+        lui.add_space(12.0);
+        let h = (left.width() * 9.0 / 16.0).min((lui.available_height() - 40.0).max(180.0));
         self.studio_preview(&mut lui, left.width(), h, true);
         lui.add_space(10.0);
-        lui.label(RichText::new("Drag an overlay to move it. Click one to change it on the right.").size(12.0).color(DIM));
+        let hint = if self.editing_other() {
+            "Only you see this scene for now: the stream shows the one marked live until you switch."
+        } else {
+            "Drag an overlay to move it. Click one to change it on the right."
+        };
+        lui.label(RichText::new(hint).size(12.0).color(DIM));
 
         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::LEFT)));
         egui::Frame::new()
@@ -4766,8 +4858,218 @@ impl ConsoleCastApp {
             });
     }
 
-    fn overlay_panel(&mut self, ui: &mut egui::Ui) {
+    /// A row of scene buttons. On the Stream screen (and on the Scenes screen
+    /// outside studio mode) a click puts the scene on the stream; in studio
+    /// mode the Scenes screen's buttons pick the scene to look at.
+    fn scene_strip(&mut self, ui: &mut egui::Ui, scenes_screen: bool) {
+        let mut clicked = None;
+        let mut add = false;
+        let edit = self.cfg.scenes[self.edit_index()].id;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            if !scenes_screen {
+                ui.label(RichText::new("SCENE").size(11.0).strong().color(MUTED));
+            }
+            for (i, sc) in self.cfg.scenes.iter().enumerate() {
+                let on_air = sc.id == self.cfg.scene;
+                let picked = scenes_screen && sc.id == edit;
+                let key = if i < 9 && !sc.keys.is_empty() { format!("  {}", hotkeys::display(&sc.keys)) } else { String::new() };
+                let font = FontId::proportional(13.0);
+                let galley = ui.painter().layout_no_wrap(sc.name.clone(), font.clone(), if on_air { TEXT } else { LABEL });
+                let kg = ui.painter().layout_no_wrap(key, FontId::proportional(11.0), DIM);
+                let dot = if on_air { 14.0 } else { 0.0 };
+                let size = Vec2::new(galley.size().x + kg.size().x + dot + 28.0, 34.0);
+                let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+                let fill = if on_air { Color32::from_rgba_unmultiplied(220, 38, 38, if self.live { 46 } else { 22 }) } else if resp.hovered() { RAISED } else { PANEL };
+                let stroke = if picked { Stroke::new(1.5, ACCENT) } else if on_air { Stroke::new(1.0, LIVE_RED.gamma_multiply(0.7)) } else { Stroke::new(1.0, FIELD_BORDER) };
+                ui.painter().rect_filled(r, 255.0, fill);
+                ui.painter().rect_stroke(r, 255.0, stroke, StrokeKind::Inside);
+                let mut x = r.left() + 14.0;
+                if on_air {
+                    ui.painter().circle_filled(Pos2::new(x + 4.0, r.center().y), 4.0, if self.live { LIVE_RED } else { LIVE_RED.gamma_multiply(0.6) });
+                    x += dot;
+                }
+                let gw = galley.size().x;
+                ui.painter().galley(Pos2::new(x, r.center().y - galley.size().y / 2.0), galley, TEXT);
+                ui.painter().galley(Pos2::new(x + gw, r.center().y - kg.size().y / 2.0), kg, DIM);
+                let tip = if on_air { "On the stream now".to_string() } else if scenes_screen && self.cfg.studio_mode { "Look at and change this scene".to_string() } else { "Switch to this scene".to_string() };
+                if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    clicked = Some(sc.id);
+                }
+            }
+            if scenes_screen && ui.add(egui::Button::new(RichText::new("+ New scene").size(13.0).color(LABEL)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, FIELD_BORDER)).corner_radius(255).min_size(Vec2::new(0.0, 34.0))).clicked() {
+                add = true;
+            }
+        });
+        if let Some(id) = clicked {
+            if scenes_screen {
+                self.scene_edit = id;
+                self.overlay_sel = None;
+                if !self.cfg.studio_mode {
+                    self.switch_scene(id);
+                }
+            } else {
+                self.switch_scene(id);
+            }
+        }
+        if add {
+            let id = self.cfg.scenes.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+            self.cfg.scenes.push(config::Scene { id, name: format!("Scene {}", self.cfg.scenes.len() + 1), ..Default::default() });
+            self.scene_edit = id;
+            self.scene_rename = Some(id);
+            self.overlay_sel = None;
+            if !self.cfg.studio_mode {
+                self.switch_scene(id);
+            }
+            self.settings_dirty = true;
+        }
+    }
+
+    /// The scene's own settings, above its overlays. True when changed.
+    fn scene_settings(&mut self, ui: &mut egui::Ui) -> bool {
         let mut dirty = false;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let ei = self.edit_index();
+        let other = self.editing_other();
+        let can_delete = self.cfg.scenes.len() > 1;
+        let w = ui.available_width() - 8.0;
+        let id = self.cfg.scenes[ei].id;
+        let mut delete = false;
+        if self.scene_rename == Some(id) {
+            let sc = &mut self.cfg.scenes[ei];
+            let r = ui.add(field(&mut sc.name, "Scene name").char_limit(40).desired_width(w));
+            if !r.has_focus() && !r.lost_focus() && !r.gained_focus() {
+                r.request_focus();
+            }
+            dirty |= r.changed();
+            if r.lost_focus() {
+                if sc.name.trim().is_empty() {
+                    sc.name = "Scene".into();
+                }
+                self.scene_rename = None;
+                dirty = true;
+            }
+        } else {
+            ui.horizontal(|ui| {
+                let sc = &self.cfg.scenes[ei];
+                ui.label(RichText::new(&sc.name).font(heading(20.0)).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    if can_delete && link_button(ui, "Delete").clicked() {
+                        delete = true;
+                    }
+                    if link_button(ui, "Rename").clicked() {
+                        self.scene_rename = Some(id);
+                    }
+                });
+            });
+        }
+        let on_air = !other;
+        ui.label(RichText::new(if on_air { "On the stream now" } else { "Not on the stream" }).size(12.0).color(if on_air { LIVE_RED } else { DIM }));
+        if other {
+            ui.add_space(4.0);
+            let name = self.cfg.scenes[ei].name.clone();
+            if big_button(ui, Vec2::new(w, 40.0), &format!("Switch to {name}"), ACCENT, BG, None, true).clicked() {
+                self.switch_scene(id);
+            }
+        }
+        ui.add_space(6.0);
+        let mut studio = self.cfg.studio_mode;
+        if switch_row(ui, "Studio mode", &mut studio, true) {
+            self.cfg.studio_mode = studio;
+            if !studio {
+                self.scene_edit = self.cfg.scene;
+            }
+            dirty = true;
+        }
+        ui.label(RichText::new("Pick a scene, get it ready, then switch to it. The stream keeps the current scene until you do.").size(12.0).color(DIM));
+        ui.add_space(8.0);
+
+        let sc = &mut self.cfg.scenes[ei];
+        field_label(ui, "Behind the overlays");
+        let cur = match sc.cover {
+            config::Cover::None => 0,
+            config::Cover::Color => 1,
+            config::Cover::Image => 2,
+        };
+        ui.scope(|ui| {
+            ui.set_width(w);
+            if let Some(i) = segmented(ui, &["Game", "Colour", "Picture"], cur, true) {
+                sc.cover = [config::Cover::None, config::Cover::Color, config::Cover::Image][i];
+                if sc.cover == config::Cover::Image && sc.cover_image.is_empty() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "webp", "bmp"]).set_title("Choose a background").pick_file() {
+                        sc.cover_image = p.to_string_lossy().into_owned();
+                    }
+                }
+                dirty = true;
+            }
+        });
+        match sc.cover {
+            config::Cover::None => {}
+            config::Cover::Color => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Colour").size(12.0).color(LABEL));
+                    dirty |= ui.color_edit_button_srgb(&mut sc.cover_color).changed();
+                });
+            }
+            config::Cover::Image => {
+                ui.horizontal(|ui| {
+                    let name = std::path::Path::new(&sc.cover_image).file_name().and_then(|n| n.to_str()).unwrap_or("No picture").to_string();
+                    path_chip(ui, &name);
+                    if link_button(ui, "Change…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
+                            sc.cover_image = p.to_string_lossy().into_owned();
+                            dirty = true;
+                        }
+                    }
+                });
+            }
+        }
+        if sc.cover != config::Cover::None {
+            ui.label(RichText::new("Hides your game, for a Starting soon or Be right back screen.").size(12.0).color(DIM));
+        }
+        dirty |= switch_row(ui, "Show the camera", &mut sc.camera, true);
+        dirty |= switch_row(ui, "Viewers hear the game", &mut sc.game_audio, true);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Hotkey").size(13.0).color(LABEL));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                let a = HotkeyAction::Scene(id);
+                if !sc.keys.is_empty() && ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(MUTED)).frame(false)).on_hover_text("No hotkey").clicked() {
+                    sc.keys.clear();
+                    dirty = true;
+                }
+                let picking = self.capturing == Some(a);
+                let text = if picking { "Press the keys…".to_string() } else if sc.keys.is_empty() { "None".to_string() } else { hotkeys::display(&sc.keys) };
+                let b = egui::Button::new(RichText::new(text).size(13.0).color(if picking { BG } else { TEXT }))
+                    .fill(if picking { ACCENT } else { RAISED })
+                    .stroke(Stroke::new(1.0, FIELD_BORDER))
+                    .corner_radius(8)
+                    .min_size(Vec2::new(110.0, 28.0));
+                if ui.add(b).on_hover_text("Click, then press the keys (Esc cancels)").clicked() {
+                    self.capturing = if picking { None } else { Some(a) };
+                }
+            });
+        });
+        if delete {
+            self.cfg.scenes.remove(ei);
+            if self.cfg.scene == id {
+                self.cfg.scene = self.cfg.scenes[ei.min(self.cfg.scenes.len() - 1)].id;
+            }
+            self.scene_edit = self.cfg.scene;
+            self.overlay_sel = None;
+            dirty = true;
+        }
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        field_label(ui, "Overlays");
+        dirty
+    }
+
+    fn overlay_panel(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = self.scene_settings(ui);
+        let ei = self.edit_index();
         ui.spacing_mut().item_spacing.y = 6.0;
         let mut on = !self.cfg.overlays_hidden;
         if switch_row(ui, "Show overlays", &mut on, true) {
@@ -4793,7 +5095,7 @@ impl ConsoleCastApp {
             }
         });
         if let Some(kind) = add {
-            let id = self.cfg.overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+            let id = self.cfg.scenes[ei].overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
             let item = match kind {
                 OverlayKind::Text => Some(OverlayItem { id, kind, text: "Your text here".into(), x: 0.5, y: 0.1, size: 0.05, ..Default::default() }),
                 OverlayKind::Clock => Some(OverlayItem { id, kind, x: 0.92, y: 0.06, size: 0.04, ..Default::default() }),
@@ -4804,7 +5106,7 @@ impl ConsoleCastApp {
                     .map(|p| OverlayItem { id, kind, path: p.to_string_lossy().into_owned(), x: 0.85, y: 0.25, size: 0.2, plate: false, ..Default::default() }),
             };
             if let Some(item) = item {
-                self.cfg.overlays.push(item);
+                self.cfg.scenes[ei].overlays.push(item);
                 self.overlay_sel = Some(id);
                 dirty = true;
             }
@@ -4812,16 +5114,16 @@ impl ConsoleCastApp {
         ui.add_space(10.0);
 
         field_label(ui, "On screen");
-        if self.cfg.overlays.is_empty() {
+        if self.cfg.scenes[ei].overlays.is_empty() {
             ui.label(RichText::new("Nothing yet. Add your socials, a logo or a clock.").size(12.0).color(DIM));
         }
         let mut remove = None;
         let mut select = None;
         let mut swap = None;
-        let count = self.cfg.overlays.len();
+        let count = self.cfg.scenes[ei].overlays.len();
         // Last in the list is drawn on top; the list shows the top first.
         for i in (0..count).rev() {
-            let o = &mut self.cfg.overlays[i];
+            let o = &mut self.cfg.scenes[ei].overlays[i];
             let sel = self.overlay_sel == Some(o.id);
             egui::Frame::new()
                 .fill(if sel { RAISED } else { BG })
@@ -4861,11 +5163,11 @@ impl ConsoleCastApp {
             self.overlay_sel = if self.overlay_sel == Some(id) { None } else { Some(id) };
         }
         if let Some((a, b)) = swap {
-            self.cfg.overlays.swap(a, b);
+            self.cfg.scenes[ei].overlays.swap(a, b);
             dirty = true;
         }
         if let Some(i) = remove {
-            let o = self.cfg.overlays.remove(i);
+            let o = self.cfg.scenes[ei].overlays.remove(i);
             if self.overlay_sel == Some(o.id) {
                 self.overlay_sel = None;
             }
@@ -4873,7 +5175,7 @@ impl ConsoleCastApp {
         }
 
         // The picked overlay's settings.
-        if let Some(o) = self.cfg.overlays.iter_mut().find(|o| Some(o.id) == self.overlay_sel) {
+        if let Some(o) = self.cfg.scenes[ei].overlays.iter_mut().find(|o| Some(o.id) == self.overlay_sel) {
             ui.add_space(12.0);
             ui.separator();
             ui.add_space(8.0);
@@ -4947,8 +5249,10 @@ impl ConsoleCastApp {
 
     /// Picking and dragging overlays on the preview.
     fn edit_overlays_on(&mut self, ui: &egui::Ui, resp: &egui::Response, pic: Rect) {
+        let ei = self.edit_index();
         let k = pic.width() / overlays::CANVAS.0 as f32;
-        let boxes = self.overlays.boxes.lock().unwrap().clone();
+        let engine = if self.editing_other() { self.editor.as_ref().unwrap_or(&self.overlays) } else { &self.overlays };
+        let boxes = engine.boxes.lock().unwrap().clone();
         let to_screen = |b: [f32; 4]| Rect::from_min_size(pic.min + Vec2::new(b[0], b[1]) * k, Vec2::new(b[2], b[3]) * k);
         let under = |p: Pos2| boxes.iter().rev().find(|(_, b)| to_screen(*b).expand(4.0).contains(p)).map(|(id, _)| *id);
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
@@ -4961,7 +5265,7 @@ impl ConsoleCastApp {
         if let Some(id) = self.overlay_drag {
             if resp.dragged() {
                 let d = resp.drag_delta();
-                if let Some(o) = self.cfg.overlays.iter_mut().find(|o| o.id == id) {
+                if let Some(o) = self.cfg.scenes[ei].overlays.iter_mut().find(|o| o.id == id) {
                     o.x = (o.x + d.x / pic.width()).clamp(0.0, 1.0);
                     o.y = (o.y + d.y / pic.height()).clamp(0.0, 1.0);
                     self.settings_dirty = true;
@@ -5004,31 +5308,7 @@ impl ConsoleCastApp {
             }
             ui.add_space(12.0);
         }
-        // A key combination being picked.
-        if let Some(a) = self.capturing {
-            let ev = ui.ctx().input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                    _ => None,
-                })
-            });
-            if let Some((key, m)) = ev {
-                if key == egui::Key::Escape {
-                    self.capturing = None;
-                } else if let Some(c) = hotkeys::Combo::from_press(key, m) {
-                    let keys = c.to_keys();
-                    for h in &mut self.cfg.hotkeys {
-                        if h.action == a {
-                            h.keys = keys.clone();
-                        } else if h.keys == keys {
-                            h.keys.clear(); // one combination, one action
-                        }
-                    }
-                    self.capturing = None;
-                    self.save();
-                }
-            }
-        }
+        self.capture_keys(ui.ctx());
 
         let avail = ui.available_rect_before_wrap();
         let col = (avail.width() - 20.0) / 2.0;
@@ -5211,6 +5491,26 @@ impl ConsoleCastApp {
         }
         if dirty {
             self.save();
+        }
+    }
+
+    /// A key combination being picked (Settings or a scene).
+    fn capture_keys(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.capturing else { return };
+        let ev = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        if let Some((key, m)) = ev {
+            if key == egui::Key::Escape {
+                self.capturing = None;
+            } else if let Some(c) = hotkeys::Combo::from_press(key, m) {
+                self.cfg.set_hotkey(a, c.to_keys());
+                self.capturing = None;
+                self.save();
+            }
         }
     }
 

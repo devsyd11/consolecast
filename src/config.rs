@@ -274,8 +274,17 @@ pub struct Config {
     pub mic: MicSettings,
     pub recording: RecordingSettings,
     pub encoding: EncodingSettings,
-    /// Pictures, text and clocks over the game.
+    /// Old overlays from before scenes; moved into a Gameplay scene on load.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<OverlayItem>,
+    /// What viewers see: the game with overlays, or a cover like "Starting
+    /// soon". One is on the stream at a time (`scene`).
+    pub scenes: Vec<Scene>,
+    /// The id of the scene on the stream.
+    pub scene: u64,
+    /// Pick a scene to look at and change, then switch to it (the stream
+    /// keeps showing the current one until then).
+    pub studio_mode: bool,
     /// All overlays hidden at once (the "Overlays on stream" switch).
     pub overlays_hidden: bool,
     /// More sounds mixed in (desktop audio through Stereo Mix, Discord…).
@@ -506,6 +515,79 @@ impl Default for AudioSource {
     }
 }
 
+/// What hides the game in a scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Cover {
+    /// The game shows.
+    #[default]
+    None,
+    Color,
+    Image,
+}
+
+/// One scene: what's over (or instead of) the game.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scene {
+    pub id: u64,
+    pub name: String,
+    /// Pictures, text and clocks; the last is drawn on top.
+    pub overlays: Vec<OverlayItem>,
+    pub cover: Cover,
+    pub cover_color: [u8; 3],
+    pub cover_image: String,
+    /// The webcam shows in this scene.
+    pub camera: bool,
+    /// Viewers hear the game in this scene.
+    pub game_audio: bool,
+    /// A key combination that switches to this scene, from any app.
+    pub keys: String,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Scene {
+            id: 0,
+            name: "Scene".into(),
+            overlays: Vec::new(),
+            cover: Cover::None,
+            cover_color: [0x12, 0x12, 0x18],
+            cover_image: String::new(),
+            camera: true,
+            game_audio: true,
+            keys: String::new(),
+        }
+    }
+}
+
+impl Scene {
+    /// Something to draw on the overlay layer (a cover, or overlays).
+    pub fn has_layer(&self) -> bool {
+        self.cover != Cover::None || !self.overlays.is_empty()
+    }
+
+    /// The scenes a fresh install (or an update) starts with; `gameplay`
+    /// holds the overlays there were before scenes.
+    pub fn starter(gameplay: Vec<OverlayItem>) -> Vec<Scene> {
+        let title = |text: &str, y: f32, size: f32| OverlayItem { id: 1, kind: OverlayKind::Text, text: text.into(), x: 0.5, y, size, plate: false, ..Default::default() };
+        let card = |id: u64, name: &str, text: &str, camera: bool| Scene {
+            id,
+            name: name.into(),
+            overlays: vec![title(text, 0.45, 0.09)],
+            cover: Cover::Color,
+            camera,
+            game_audio: false,
+            ..Default::default()
+        };
+        vec![
+            card(1, "Starting soon", "Starting soon", false),
+            Scene { id: 2, name: "Gameplay".into(), overlays: gameplay, ..Default::default() },
+            card(3, "Be right back", "Be right back", false),
+            card(4, "Ending", "Thanks for watching!", true),
+        ]
+    }
+}
+
 /// Something a key combination does, from any app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HotkeyAction {
@@ -515,6 +597,8 @@ pub enum HotkeyAction {
     ToggleReplay,
     ToggleCamera,
     ToggleOverlays,
+    /// Switch to the scene with this id (keys are kept on the scene).
+    Scene(u64),
 }
 
 impl HotkeyAction {
@@ -534,6 +618,7 @@ impl HotkeyAction {
             HotkeyAction::ToggleReplay => "Start / stop the replay buffer",
             HotkeyAction::ToggleCamera => "Show / hide the camera",
             HotkeyAction::ToggleOverlays => "Show / hide overlays",
+            HotkeyAction::Scene(_) => "Switch scene",
         }
     }
     /// What a fresh install uses (Ctrl+Alt+M was the only hotkey before).
@@ -936,17 +1021,69 @@ impl Config {
             keys.push(Hotkey { action: a, keys: k.unwrap_or_else(|| a.default_keys().to_string()) });
         }
         self.hotkeys = keys;
-        // Every overlay needs its own id (dragging and the preview use it).
+        // Scenes: the overlays from before scenes go into Gameplay.
+        if self.scenes.is_empty() {
+            self.scenes = Scene::starter(std::mem::take(&mut self.overlays));
+            self.scene = 2;
+        } else if !self.overlays.is_empty() {
+            let old = std::mem::take(&mut self.overlays);
+            self.scenes[0].overlays.extend(old);
+        }
+        // Every scene, and every overlay in it, needs its own id (dragging,
+        // the preview and hotkeys use them).
         let mut seen = std::collections::HashSet::new();
-        let mut next = self.overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
-        for o in &mut self.overlays {
-            if o.id == 0 || !seen.insert(o.id) {
-                o.id = next;
+        let mut next = self.scenes.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        for sc in &mut self.scenes {
+            if sc.id == 0 || !seen.insert(sc.id) {
+                sc.id = next;
                 seen.insert(next);
                 next += 1;
             }
+            let mut seen = std::collections::HashSet::new();
+            let mut next = sc.overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+            for o in &mut sc.overlays {
+                if o.id == 0 || !seen.insert(o.id) {
+                    o.id = next;
+                    seen.insert(next);
+                    next += 1;
+                }
+            }
+        }
+        if !self.scenes.iter().any(|s| s.id == self.scene) {
+            self.scene = self.scenes[0].id;
         }
         self
+    }
+
+    /// The scene on the stream.
+    pub fn program(&self) -> &Scene {
+        self.scenes.iter().find(|s| s.id == self.scene).unwrap_or(&self.scenes[0])
+    }
+
+    /// Gives `a` these keys; whatever had them before loses them (one
+    /// combination, one action).
+    pub fn set_hotkey(&mut self, a: HotkeyAction, keys: String) {
+        for h in &mut self.hotkeys {
+            if h.action == a {
+                h.keys = keys.clone();
+            } else if h.keys == keys {
+                h.keys.clear();
+            }
+        }
+        for sc in &mut self.scenes {
+            if HotkeyAction::Scene(sc.id) == a {
+                sc.keys = keys.clone();
+            } else if sc.keys == keys {
+                sc.keys.clear();
+            }
+        }
+    }
+
+    /// Every hotkey: the fixed ones, then each scene's.
+    pub fn all_hotkeys(&self) -> Vec<Hotkey> {
+        let mut v = self.hotkeys.clone();
+        v.extend(self.scenes.iter().map(|s| Hotkey { action: HotkeyAction::Scene(s.id), keys: s.keys.clone() }));
+        v
     }
 
     pub fn console(&self) -> Option<&Console> {
@@ -1023,6 +1160,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_overlays_become_the_gameplay_scene() {
+        let json = r#"{"overlays":[{"id":7,"kind":"Clock"}],"hotkeys":[{"action":"MuteMic","keys":"Ctrl+Alt+M"}]}"#;
+        let mut c: Config = serde_json::from_str::<Config>(json).unwrap().normalized();
+        assert!(c.overlays.is_empty());
+        assert_eq!(c.scenes.len(), 4);
+        assert_eq!(c.program().name, "Gameplay");
+        assert_eq!(c.program().overlays[0].kind, OverlayKind::Clock);
+        assert!(c.scenes[0].has_layer() && !c.scenes[0].game_audio);
+        // Scene hotkeys join the others, and keys move rather than repeat.
+        c.set_hotkey(HotkeyAction::Scene(1), "Ctrl+Alt+M".into());
+        assert_eq!(c.hotkey(HotkeyAction::MuteMic), "");
+        assert!(c.all_hotkeys().contains(&Hotkey { action: HotkeyAction::Scene(1), keys: "Ctrl+Alt+M".into() }));
+        // Saved and loaded again: unchanged.
+        let again: Config = serde_json::from_str::<Config>(&serde_json::to_string(&c).unwrap()).unwrap().normalized();
+        assert_eq!(again.scenes, c.scenes);
+    }
 
     #[test]
     fn camera_goes_where_it_was_dragged() {

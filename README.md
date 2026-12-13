@@ -130,11 +130,22 @@ Settings → Privacy & Security → Local Network**.
   volume and mute. For the computer's own sound, use Stereo Mix or VB-Cable
   (Windows) or BlackHole (Mac).
 
-**Overlays.** Open **Overlays** (the layers in the sidebar) to put text, a
-clock or pictures (PNG, JPG…) over the game. Drag them on the preview to move
-them, and change size, colour and backing on the right. They show on the
-stream, in recordings and in replays. While live, changes show right away;
-overlays added to a stream that had none join the next time you go live.
+**Scenes.** Open **Scenes** (the layers in the sidebar). ConsoleCast starts
+with *Starting soon*, *Gameplay*, *Be right back* and *Ending*; add, rename or
+delete your own. Each scene has:
+
+- Overlays: text, a clock or pictures (PNG, JPG…) over the game. Drag them on
+  the preview to move them, and change size, colour and backing on the right.
+- What's behind them: the game, or a colour or picture that hides it.
+- Whether the camera shows and whether viewers hear the game.
+- An optional hotkey that switches to it from any app.
+
+Switch scenes with the buttons under the Stream screen's preview, on the
+Scenes screen, or with their hotkeys. In **Studio mode** you can pick a
+scene and get it ready while the stream keeps the current one, then press
+**Switch**. Scenes show on the stream, in recordings and in replays. While
+live, changes show right away. If no scene had a cover or overlays when you
+went live, they join the next time you go live.
 
 **Recording and replays.** On the Stream screen, once the console is
 connected:
@@ -148,7 +159,7 @@ connected:
 **Hotkeys** work from any app, even while you play. Set them under
 **Settings** (the gear): mute the mic (**Ctrl + Alt + M** by
 default), save a replay (**Ctrl + Alt + S**), start / stop recording or the
-replay buffer, and show / hide the camera or overlays.
+replay buffer, show / hide the camera or overlays, and switch scenes.
 
 **Encoding**, also under Settings: trade picture quality against work
 (Best quality, Balanced, Fastest), the keyframe interval, and H.264, HEVC or
@@ -252,7 +263,8 @@ right-click it and choose **Open** the first time.
 | `src/capture.rs` | Webcam and microphone through ffmpeg (DirectShow or AVFoundation), and the mic mix |
 | `src/frames.rs` | The built-in gamer frames, your own PNG frames, and the gamertag plate |
 | `src/studio.rs` | Keeps the webcam, mic and frame in step with the settings |
-| `src/overlays.rs` | Draws the text, clock and picture overlays into one layer for the preview and every output |
+| `src/camfx.rs` | Green screen, colour correction and .cube LUT looks for the webcam picture |
+| `src/overlays.rs` | Draws a scene (its cover, then its text, clock and picture overlays) into one layer for the preview and every output |
 | `src/replay.rs` | Recording file names, and saving the replay buffer's pieces as one MP4 |
 | `src/hotkeys.rs` | Global hotkeys (RegisterHotKey on Windows, Carbon on macOS) |
 | `src/sysstats.rs` | CPU use for the stats window |
