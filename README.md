@@ -147,6 +147,9 @@ delete your own. Each scene has:
   see-through background and moves about 10 times a second. Pages keep
   running when their scene isn't showing, so alerts stay connected. This needs
   Edge or Chrome installed, and pages' sounds aren't played.
+- Twitch chat: type your channel under Chat and alerts to read your chat
+  there (no login needed), and add a Chat overlay to show the latest messages
+  on stream. Messages that moderators remove disappear from it too.
 - What's behind them: the game, or a colour or picture that hides it.
 - Whether the camera shows and whether viewers hear the game.
 - An optional hotkey that switches to it from any app.
@@ -282,6 +285,7 @@ right-click it and choose **Open** the first time.
 | `src/studio.rs` | Keeps the webcam, mic and frame in step with the settings |
 | `src/source.rs` | Capture card and screen capture: H.264 frames and sound handed on like the console's |
 | `src/browser.rs` | Web page overlays: a hidden headless Edge/Chrome, pictured through its DevTools protocol |
+| `src/chat.rs` | Twitch chat, read anonymously over IRC: messages, removals, and subs, gifts, raids and bits |
 | `src/camfx.rs` | Green screen, colour correction and .cube LUT looks for the webcam picture |
 | `src/overlays.rs` | Draws a scene (its cover, then its text, clock and picture overlays) into one layer for the preview and every output |
 | `src/replay.rs` | Recording file names, and saving the replay buffer's pieces as one MP4 |

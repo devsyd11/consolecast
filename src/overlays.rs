@@ -6,6 +6,7 @@
 
 use crate::config::{Cover, OverlayItem, OverlayKind, Scene};
 use crate::browser::Frames;
+use crate::chat::Feed;
 use crate::streamer::{Layer, Sprite, SpriteSlot};
 use eframe::egui;
 use std::collections::HashMap;
@@ -68,7 +69,7 @@ pub struct Overlays {
 }
 
 impl Overlays {
-    pub fn start(ctx: egui::Context, pages: Frames) -> Overlays {
+    pub fn start(ctx: egui::Context, pages: Frames, chat: Arc<Feed>) -> Overlays {
         let sprite: SpriteSlot = Arc::new(Mutex::new(Sprite::default()));
         let boxes: Boxes = Arc::new(Mutex::new(Vec::new()));
         let wanted = Arc::new(Mutex::new(Wanted { scene: 0, items: Vec::new(), hidden: false, back: Backdrop::None, ffmpeg: None }));
@@ -88,13 +89,21 @@ impl Overlays {
                         (w.scene, w.items.clone(), w.hidden, w.back.clone(), w.ffmpeg.clone())
                     };
                     let clock = if items.iter().any(|i| i.visible && i.kind == OverlayKind::Clock) { clock_key() } else { String::new() };
-                    let page_v = if !hidden && items.iter().any(|i| i.visible && i.kind == OverlayKind::Browser) { pages.version() } else { 0 };
+                    let shows = |k: OverlayKind| !hidden && items.iter().any(|i| i.visible && i.kind == k);
+                    let mut page_v = if shows(OverlayKind::Browser) { pages.version() } else { 0 };
+                    if shows(OverlayKind::Chat) {
+                        // New messages, and (when they fade) once a second.
+                        page_v = page_v.wrapping_add(chat.version() << 20);
+                        if items.iter().any(|i| i.kind == OverlayKind::Chat && i.fade_secs > 0) {
+                            page_v = page_v.wrapping_add(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) << 40);
+                        }
+                    }
                     if g != drawn_gen || clock != drawn_clock || page_v != drawn_pages {
                         drawn_gen = g;
                         drawn_clock = clock;
                         drawn_pages = page_v;
                         let page = |id: u64| pages.get((scene, id));
-                        let (rgba, b) = render(&items, hidden, &back, ffmpeg.as_deref(), &mut cache, &page);
+                        let (rgba, b) = render(&items, hidden, &back, ffmpeg.as_deref(), &mut cache, &page, &chat);
                         *boxes.lock().unwrap() = b;
                         let mut s = sprite.lock().unwrap();
                         *s = Sprite { seq: s.seq + 1, w: CANVAS.0, h: CANVAS.1, rgba: Arc::new(rgba) };
@@ -167,6 +176,7 @@ fn render(
     ffmpeg: Option<&Path>,
     cache: &mut Cache,
     page: &dyn Fn(u64) -> Option<Arc<Img>>,
+    chat: &Feed,
 ) -> (Vec<u8>, Vec<(u64, [f32; 4])>) {
     let (cw, ch) = CANVAS;
     let mut out = vec![0u8; (cw * ch * 4) as usize];
@@ -194,7 +204,7 @@ fn render(
         return (out, boxes);
     }
     // Pictures kept a little while after they're no longer used.
-    if cache.texts.len() > 64 {
+    if cache.texts.len() > 400 {
         cache.texts.clear();
     }
     for it in items.iter().filter(|i| i.visible) {
@@ -210,13 +220,17 @@ fn render(
             boxes.push((it.id, [x0 as f32, y0 as f32, ow as f32, oh as f32]));
             continue;
         }
+        if it.kind == OverlayKind::Chat {
+            boxes.push((it.id, draw_chat(&mut out, it, chat, cache)));
+            continue;
+        }
         let px = (it.size.clamp(0.01, 1.0) * ch as f32).round().max(8.0) as u32;
         let img = match it.kind {
             OverlayKind::Image => {
                 let (Some(ff), false) = (ffmpeg, it.path.is_empty()) else { continue };
                 cache.images.entry((it.path.clone(), px)).or_insert_with(|| load_image(ff, &it.path, px).map(Arc::new)).clone()
             }
-            OverlayKind::Browser => continue,
+            OverlayKind::Browser | OverlayKind::Chat => continue,
             OverlayKind::Text | OverlayKind::Clock => {
                 let text = if it.kind == OverlayKind::Clock { clock_text(it.clock_24h, it.clock_seconds) } else { it.text.trim().to_string() };
                 if text.is_empty() {
@@ -237,6 +251,93 @@ fn render(
         boxes.push((it.id, [x0 as f32, y0 as f32, bw as f32, bh as f32]));
     }
     (out, boxes)
+}
+
+/// The chat box: the latest messages, newest at the bottom, each wrapped to
+/// the box's width. Returns where the box is.
+fn draw_chat(out: &mut [u8], it: &OverlayItem, chat: &Feed, cache: &mut Cache) -> [f32; 4] {
+    let (cw, ch) = (CANVAS.0 as f32, CANVAS.1 as f32);
+    let px = (it.size.clamp(0.01, 0.2) * ch).round().max(8.0) as u32;
+    let line_h = (px as f32 * 1.3).round() as i32;
+    let lines = it.chat_lines.clamp(1, 40) as i32;
+    let pad = if it.plate { (px as f32 * 0.6) as i32 } else { 0 };
+    let bw = (it.chat_w.clamp(0.08, 1.0) * cw).round() as i32;
+    let bh = lines * line_h + pad * 2;
+    let x0 = (it.x * cw - bw as f32 / 2.0).round() as i32;
+    let y0 = (it.y * ch - bh as f32 / 2.0).round() as i32;
+    let text_w = (bw - pad * 2).max(40) as f32;
+    let fresh = |m: &crate::chat::ChatMsg| it.fade_secs == 0 || m.at.elapsed().as_secs() < it.fade_secs as u64;
+    // Lines of the latest messages: (name part, its colour, the rest).
+    let mut rows: Vec<(String, [u8; 3], String)> = Vec::new();
+    for m in chat.latest(lines as usize).iter().filter(|m| fresh(m)) {
+        let name = format!("{}: ", m.name);
+        let mut avail = text_w - text_width(&name, px);
+        let mut first = true;
+        let mut cur = String::new();
+        for word in m.text.split_whitespace() {
+            let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if cur.is_empty() || text_width(&cand, px) <= avail {
+                cur = cand;
+            } else {
+                rows.push((if first { name.clone() } else { String::new() }, m.color, std::mem::take(&mut cur)));
+                first = false;
+                avail = text_w;
+                cur = word.to_string();
+            }
+        }
+        rows.push((if first { name } else { String::new() }, m.color, cur));
+    }
+    // Whole messages only: none that starts above the box.
+    let mut skip = rows.len().saturating_sub(lines as usize);
+    while skip < rows.len() && rows[skip].0.is_empty() {
+        skip += 1;
+    }
+    let rows = &rows[skip..];
+    if !rows.is_empty() && it.plate {
+        let used = rows.len() as i32 * line_h + pad * 2;
+        plate(out, x0, y0 + bh - used, bw as u32, used as u32, pad as f32 * 0.9);
+    }
+    let mut y = y0 + bh - pad - rows.len() as i32 * line_h;
+    for (name, color, text) in rows {
+        let mut x = x0 + pad;
+        if !name.is_empty() {
+            if let Some(img) = cached_text(cache, name, px, *color) {
+                blit(out, &img, x, y);
+                x += img.w as i32 - 2;
+            }
+        }
+        if let Some(img) = cached_text(cache, text, px, it.color) {
+            blit(out, &img, x, y);
+        }
+        y += line_h;
+    }
+    [x0 as f32, y0 as f32, bw as f32, bh as f32]
+}
+
+fn cached_text(cache: &mut Cache, text: &str, px: u32, color: [u8; 3]) -> Option<Arc<Img>> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    cache.texts.entry((text.to_string(), px, color)).or_insert_with(|| text_image(text, px, color).map(Arc::new)).clone()
+}
+
+/// How wide `text` is drawn `px` tall.
+fn text_width(text: &str, px: u32) -> f32 {
+    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+    let Some((data, index)) = font() else { return text.chars().count() as f32 * px as f32 * 0.55 };
+    let Ok(font) = FontRef::try_from_slice_and_index(data, *index) else { return 0.0 };
+    let sf = font.as_scaled(PxScale::from(px as f32));
+    let mut w = 0.0;
+    let mut prev = None;
+    for c in text.chars().filter(|c| !c.is_control()) {
+        let id = sf.glyph_id(c);
+        if let Some(p) = prev {
+            w += sf.kern(p, id);
+        }
+        w += sf.h_advance(id);
+        prev = Some(id);
+    }
+    w
 }
 
 /// "Over" for straight alpha: `src` at (x, y) onto the canvas.
@@ -473,6 +574,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chat_box_shows_whole_latest_messages() {
+        let feed = Feed::default();
+        let long = "word ".repeat(40);
+        for (i, t) in ["first", long.as_str(), "last one"].iter().enumerate() {
+            feed.push(crate::chat::ChatMsg { id: i.to_string(), user: "u".into(), name: format!("N{i}"), color: [255, 0, 0], text: t.to_string(), at: std::time::Instant::now() });
+        }
+        let it = OverlayItem { id: 1, kind: OverlayKind::Chat, x: 0.2, y: 0.6, size: 0.03, chat_w: 0.3, chat_lines: 4, ..Default::default() };
+        let mut cache = Cache::default();
+        let (rgba, boxes) = render(&[it.clone()], false, &Backdrop::None, None, &mut cache, &|_| None, &feed);
+        let b = boxes[0].1;
+        assert!((b[2] - 0.3 * CANVAS.0 as f32).abs() < 2.0, "{b:?}");
+        // Something is drawn inside the box, nothing outside it.
+        let lit = |x0: f32, x1: f32| {
+            let mut n = 0;
+            for y in 0..CANVAS.1 as usize {
+                for x in (x0.max(0.0) as usize)..(x1.min(CANVAS.0 as f32) as usize) {
+                    n += (rgba[(y * CANVAS.0 as usize + x) * 4 + 3] > 0) as usize;
+                }
+            }
+            n
+        };
+        assert!(lit(b[0], b[0] + b[2]) > 1000);
+        assert_eq!(lit(b[0] + b[2] + 4.0, CANVAS.0 as f32), 0);
+        // The long message needs more than 4 lines with "last one", so
+        // it's left out whole: the box only holds "last one" then, and
+        // there's no red name text above it except N2's line.
+        let red_rows: Vec<usize> = (0..CANVAS.1 as usize)
+            .filter(|y| (b[0] as usize..(b[0] + b[2]) as usize).any(|x| {
+                let p = &rgba[(y * CANVAS.0 as usize + x) * 4..][..4];
+                p[3] > 200 && p[0] > 200 && p[1] < 60
+            }))
+            .collect();
+        let span = red_rows.last().unwrap() - red_rows.first().unwrap();
+        assert!(span < (0.03 * CANVAS.1 as f32 * 1.3) as usize, "one name line only, got a span of {span}");
+    }
+
+    #[test]
     fn text_and_clock_overlays_are_drawn_where_asked() {
         let mut cache = Cache::default();
         let items = vec![
@@ -480,7 +618,7 @@ mod tests {
             OverlayItem { id: 2, kind: OverlayKind::Clock, x: 0.9, y: 0.9, size: 0.04, plate: false, ..Default::default() },
             OverlayItem { id: 3, text: "hidden".into(), visible: false, ..Default::default() },
         ];
-        let (rgba, boxes) = render(&items, false, &Backdrop::None, None, &mut cache, &|_| None);
+        let (rgba, boxes) = render(&items, false, &Backdrop::None, None, &mut cache, &|_| None, &Feed::default());
         assert_eq!(rgba.len(), (CANVAS.0 * CANVAS.1 * 4) as usize);
         if font().is_none() {
             return; // no system font on this machine
@@ -495,10 +633,10 @@ mod tests {
         // Away from the overlays, the layer is see-through.
         assert_eq!(rgba[at(100.0, 540.0) + 3], 0);
         // Everything hidden: nothing drawn.
-        let (rgba, boxes) = render(&items, true, &Backdrop::None, None, &mut cache, &|_| None);
+        let (rgba, boxes) = render(&items, true, &Backdrop::None, None, &mut cache, &|_| None, &Feed::default());
         assert!(boxes.is_empty() && rgba.iter().all(|v| *v == 0));
         // A cover hides the whole game, under the overlays.
-        let (rgba, boxes) = render(&items, false, &Backdrop::Color([10, 20, 30]), None, &mut cache, &|_| None);
+        let (rgba, boxes) = render(&items, false, &Backdrop::Color([10, 20, 30]), None, &mut cache, &|_| None, &Feed::default());
         assert_eq!(boxes.len(), 2);
         assert_eq!(&rgba[at(100.0, 540.0)..at(100.0, 540.0) + 4], &[10, 20, 30, 255]);
     }

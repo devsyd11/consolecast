@@ -6,6 +6,7 @@ mod app;
 mod browser;
 mod camfx;
 mod capture;
+mod chat;
 mod chiaki;
 mod config;
 mod cpuid;

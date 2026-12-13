@@ -292,10 +292,20 @@ pub struct Config {
     /// More sounds mixed in (desktop audio through Stereo Mix, Discord…).
     pub audio_sources: Vec<AudioSource>,
     pub hotkeys: Vec<Hotkey>,
+    /// Reading chat (and alerts) from Twitch.
+    pub chat: ChatSettings,
     /// Saved setups to switch between (one per game, say).
     pub profiles: Vec<Profile>,
     /// The profile last used or saved; empty = none.
     pub profile: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatSettings {
+    pub on: bool,
+    /// The Twitch channel whose chat is read (no login needed).
+    pub twitch: String,
 }
 
 /// A saved setup: the parts of `Config` in `PROFILE_KEYS`, plus which
@@ -307,8 +317,8 @@ pub struct Profile {
     pub settings: serde_json::Value,
 }
 
-const PROFILE_KEYS: [&str; 12] = [
-    "quality", "source", "camera", "mic", "recording", "encoding", "scenes", "scene", "studio_mode", "overlays_hidden", "audio_sources", "hotkeys",
+const PROFILE_KEYS: [&str; 13] = [
+    "chat", "quality", "source", "camera", "mic", "recording", "encoding", "scenes", "scene", "studio_mode", "overlays_hidden", "audio_sources", "hotkeys",
 ];
 
 /// How video is encoded, for streams and recordings.
@@ -461,6 +471,8 @@ pub enum OverlayKind {
     Clock,
     /// A web page (alert box, chat widget…), see `browser`.
     Browser,
+    /// The latest Twitch chat messages (see `chat`).
+    Chat,
 }
 
 /// One picture, line of text or clock over the game. Positions and sizes
@@ -490,6 +502,11 @@ pub struct OverlayItem {
     pub url: String,
     pub page_w: u32,
     pub page_h: u32,
+    /// Chat: box width (fraction of the picture), lines shown, and seconds
+    /// a message stays (0 = until pushed out).
+    pub chat_w: f32,
+    pub chat_lines: u32,
+    pub fade_secs: u32,
 }
 
 impl Default for OverlayItem {
@@ -510,6 +527,9 @@ impl Default for OverlayItem {
             url: String::new(),
             page_w: 800,
             page_h: 600,
+            chat_w: 0.28,
+            chat_lines: 8,
+            fade_secs: 0,
         }
     }
 }
@@ -521,6 +541,7 @@ impl OverlayItem {
             OverlayKind::Text => self.text.trim().chars().take(28).collect(),
             OverlayKind::Clock => "Clock".into(),
             OverlayKind::Image => Path::new(&self.path).file_name().and_then(|n| n.to_str()).unwrap_or("Picture").to_string(),
+            OverlayKind::Chat => "Chat".into(),
             OverlayKind::Browser => {
                 let u = self.url.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
                 if u.is_empty() { "Web page".into() } else { u.chars().take(28).collect() }
@@ -638,9 +659,10 @@ impl Default for Scene {
 }
 
 impl Scene {
-    /// Has a web page (streams then take the layer more often).
+    /// Has something that moves: a web page or chat (streams then take
+    /// the layer more often).
     pub fn has_page(&self) -> bool {
-        self.overlays.iter().any(|o| o.kind == OverlayKind::Browser)
+        self.overlays.iter().any(|o| matches!(o.kind, OverlayKind::Browser | OverlayKind::Chat))
     }
 
     /// Something to draw on the overlay layer (a cover, or overlays).

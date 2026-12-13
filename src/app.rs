@@ -488,6 +488,7 @@ enum Screen {
     Main,
     Studio,
     Overlays,
+    Chat,
     Destinations,
     Consoles,
     Settings,
@@ -546,6 +547,10 @@ pub struct ConsoleCastApp {
     overlays: Overlays,
     /// Web pages of every scene, kept running.
     pages: crate::browser::Pool,
+    /// Chat messages and alerts, from `chat`.
+    chat_feed: Arc<crate::chat::Feed>,
+    chat: Option<crate::chat::TwitchChat>,
+    chat_typed: Option<(Option<String>, Instant)>,
     overlay_texture: Option<egui::TextureHandle>,
     overlay_seq: u64,
     /// The scene looked at and changed on the Scenes screen. In studio
@@ -625,7 +630,8 @@ impl ConsoleCastApp {
         let hub = Arc::new(Hub::new(ctx.clone()));
         let studio = Studio::new(ctx.clone(), hub.mic.clone());
         let pages = crate::browser::Pool::default();
-        let overlays = Overlays::start(ctx.clone(), pages.frames());
+        let chat_feed = Arc::new(crate::chat::Feed::default());
+        let overlays = Overlays::start(ctx.clone(), pages.frames(), chat_feed.clone());
         let hotkeys = Hotkeys::start(ctx.clone(), hub.mic.clone());
         let preview = hub.preview.clone();
         let ffmpeg = streamer::find_ffmpeg(&cfg.ffmpeg_path);
@@ -666,6 +672,9 @@ impl ConsoleCastApp {
             notice: None,
             overlays,
             pages,
+            chat_feed,
+            chat: None,
+            chat_typed: None,
             overlay_texture: None,
             overlay_seq: 0,
             scene_edit: 0,
@@ -1485,11 +1494,29 @@ impl ConsoleCastApp {
             })
             .collect();
         self.pages.sync(&pages);
+        // Twitch chat follows its settings (a channel being typed, once
+        // it stays put a moment).
+        let want = crate::chat::clean_channel(&self.cfg.chat.twitch);
+        let want = (self.cfg.chat.on && !want.is_empty()).then_some(want);
+        if self.chat_typed.as_ref().map(|(w, _)| w) != Some(&want) {
+            self.chat_typed = Some((want.clone(), Instant::now()));
+        }
+        let settled = self.chat_typed.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_millis(800)) || want.is_none();
+        if !settled {
+            ctx.request_repaint_after(Duration::from_millis(850));
+        }
+        if settled && self.chat.as_ref().map(|c| &c.channel) != want.as_ref() {
+            self.chat = None;
+            if let Some(ch) = want {
+                self.hub.push_log(format!("Reading Twitch chat of {ch}"));
+                self.chat = Some(crate::chat::TwitchChat::start(&ch, self.chat_feed.clone()));
+            }
+        }
         self.overlays.show(self.cfg.program(), self.cfg.overlays_hidden, self.ffmpeg.as_deref());
         if self.editing_other() && self.screen == Screen::Overlays {
             let ei = self.edit_index();
-            let frames = self.pages.frames();
-            let ed = self.editor.get_or_insert_with(|| Overlays::start(ctx.clone(), frames));
+            let (frames, feed) = (self.pages.frames(), self.chat_feed.clone());
+            let ed = self.editor.get_or_insert_with(|| Overlays::start(ctx.clone(), frames, feed));
             ed.show(&self.cfg.scenes[ei], self.cfg.overlays_hidden, self.ffmpeg.as_deref());
             let sp = ed.sprite.lock().unwrap();
             if sp.seq != self.editor_seq && sp.w > 0 && sp.rgba.len() == (sp.w * sp.h * 4) as usize {
@@ -1633,6 +1660,7 @@ impl eframe::App for ConsoleCastApp {
                     Screen::Studio => self.studio_screen(ui),
                     Screen::Overlays => self.overlays_screen(ui),
                     Screen::Settings => self.settings_screen(ui),
+                    Screen::Chat => self.chat_screen(ui),
                     Screen::Destinations => self.destinations_screen(ui),
                     Screen::Consoles => self.consoles_screen(ui),
                 }
@@ -1675,6 +1703,7 @@ enum Icon {
     Stream,
     Camera,
     Layers,
+    Chat,
     Globe,
     Gamepad,
     Gear,
@@ -1701,6 +1730,7 @@ impl ConsoleCastApp {
             (Icon::Stream, "Stream", self.screen == Screen::Main),
             (Icon::Camera, "Camera & mic", self.screen == Screen::Studio),
             (Icon::Layers, "Scenes", self.screen == Screen::Overlays),
+            (Icon::Chat, "Chat and alerts", self.screen == Screen::Chat),
             (Icon::Globe, "Destinations", self.screen == Screen::Destinations),
             (Icon::Gamepad, "Consoles", matches!(self.screen, Screen::Consoles | Screen::Pairing)),
             (Icon::Gear, "Settings", self.screen == Screen::Settings),
@@ -1724,9 +1754,10 @@ impl ConsoleCastApp {
             }
             if resp.clicked() {
                 match icon {
-                    Icon::Stream if self.cfg.pairing().is_some() => self.screen = Screen::Main,
+                    Icon::Stream if self.cfg.pairing().is_some() || self.cfg.source.kind != config::SourceKind::Console => self.screen = Screen::Main,
                     Icon::Camera => self.screen = Screen::Studio,
                     Icon::Layers => self.screen = Screen::Overlays,
+                    Icon::Chat => self.screen = Screen::Chat,
                     Icon::Gear => self.screen = Screen::Settings,
                     Icon::Chart => self.show_stats = !self.show_stats,
                     Icon::Globe => self.screen = Screen::Destinations,
@@ -3905,6 +3936,14 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
                 }
             }
         }
+        Icon::Chat => {
+            let body = Rect::from_center_size(c + Vec2::new(0.0, -1.5), Vec2::new(18.0, 13.0));
+            p.rect_stroke(body, 4.0, s, StrokeKind::Middle);
+            p.add(egui::Shape::line(vec![body.left_bottom() + Vec2::new(4.0, 0.0), body.left_bottom() + Vec2::new(3.0, 4.5), body.left_bottom() + Vec2::new(8.5, 0.0)], s));
+            for dx in [-4.0, 0.0, 4.0] {
+                p.circle_filled(body.center() + Vec2::new(dx, 0.0), 1.1, color);
+            }
+        }
         Icon::Gamepad => {
             let body = Rect::from_center_size(c, Vec2::new(20.0, 12.0));
             p.rect_stroke(body, 6.0, s, StrokeKind::Middle);
@@ -5235,7 +5274,7 @@ impl ConsoleCastApp {
         ui.add_space(8.0);
         field_label(ui, "Add");
         let mut add = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if pill_button(ui, "Text").clicked() {
                 add = Some(OverlayKind::Text);
             }
@@ -5248,12 +5287,16 @@ impl ConsoleCastApp {
             if pill_button(ui, "Web page").clicked() {
                 add = Some(OverlayKind::Browser);
             }
+            if pill_button(ui, "Chat").clicked() {
+                add = Some(OverlayKind::Chat);
+            }
         });
         if let Some(kind) = add {
             let id = self.cfg.scenes[ei].overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
             let item = match kind {
                 OverlayKind::Text => Some(OverlayItem { id, kind, text: "Your text here".into(), x: 0.5, y: 0.1, size: 0.05, ..Default::default() }),
                 OverlayKind::Clock => Some(OverlayItem { id, kind, x: 0.92, y: 0.06, size: 0.04, ..Default::default() }),
+                OverlayKind::Chat => Some(OverlayItem { id, kind, x: 0.17, y: 0.62, size: 0.024, ..Default::default() }),
                 OverlayKind::Browser => Some(OverlayItem { id, kind, x: 0.5, y: 0.3, size: 0.5, page_w: 800, page_h: 600, plate: false, ..Default::default() }),
                 OverlayKind::Image => rfd::FileDialog::new()
                     .add_filter("Picture", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
@@ -5300,6 +5343,7 @@ impl ConsoleCastApp {
                             OverlayKind::Clock => "CLOCK",
                             OverlayKind::Image => "PICTURE",
                             OverlayKind::Browser => "PAGE",
+                            OverlayKind::Chat => "CHAT",
                         };
                         ui.label(RichText::new(kind).size(10.0).strong().color(MUTED));
                         if ui.add(egui::Label::new(RichText::new(o.name()).size(13.0).color(TEXT)).truncate().sense(Sense::click())).clicked() {
@@ -5333,6 +5377,8 @@ impl ConsoleCastApp {
 
         // The picked overlay's settings.
         let scene_id = self.cfg.scenes[ei].id;
+        let chat_status = self.chat_status_text();
+        let mut open_chat = false;
         if let Some(o) = self.cfg.scenes[ei].overlays.iter_mut().find(|o| Some(o.id) == self.overlay_sel) {
             ui.add_space(12.0);
             ui.separator();
@@ -5360,6 +5406,23 @@ impl ConsoleCastApp {
                 }
                 ui.label(RichText::new("Works with Streamlabs and StreamElements alert boxes and chat widgets, and YouTube or Kick chat popouts. The page's background is see-through; its sound isn't played.").size(12.0).color(DIM));
             }
+            if o.kind == OverlayKind::Chat {
+                ui.label(RichText::new(&chat_status.0).size(12.0).color(chat_status.1));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Width").size(12.0).color(LABEL));
+                    dirty |= ui.add(egui::Slider::new(&mut o.chat_w, 0.1..=0.6).show_value(false)).changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Lines").size(12.0).color(LABEL));
+                    dirty |= ui.add(egui::DragValue::new(&mut o.chat_lines).range(1..=40)).changed();
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Hide after").size(12.0).color(LABEL));
+                    dirty |= ui.add(egui::DragValue::new(&mut o.fade_secs).range(0..=600).custom_formatter(|v, _| if v == 0.0 { "never".into() } else { format!("{v} s") })).changed();
+                });
+                if link_button(ui, "Chat settings…").clicked() {
+                    open_chat = true;
+                }
+            }
             if o.kind == OverlayKind::Image {
                 field_label(ui, "Picture");
                 ui.horizontal(|ui| {
@@ -5383,7 +5446,7 @@ impl ConsoleCastApp {
                 });
             });
             ui.spacing_mut().slider_width = w;
-            let range = if matches!(o.kind, OverlayKind::Image | OverlayKind::Browser) { 0.04..=1.0 } else { 0.02..=0.2 };
+            let range = if matches!(o.kind, OverlayKind::Image | OverlayKind::Browser) { 0.04..=1.0 } else if o.kind == OverlayKind::Chat { 0.012..=0.06 } else { 0.02..=0.2 };
             dirty |= ui.add(egui::Slider::new(&mut o.size, range).show_value(false)).changed();
             if !matches!(o.kind, OverlayKind::Image | OverlayKind::Browser) {
                 field_label(ui, "Colour");
@@ -5416,6 +5479,9 @@ impl ConsoleCastApp {
                     }
                 }
             });
+        }
+        if open_chat {
+            self.screen = Screen::Chat;
         }
         if dirty {
             self.settings_dirty = true;
@@ -5522,6 +5588,99 @@ impl ConsoleCastApp {
                         }
                     });
                 });
+        }
+    }
+
+    fn chat_status_text(&self) -> (String, Color32) {
+        use crate::chat::Status;
+        if !self.cfg.chat.on || self.cfg.chat.twitch.trim().is_empty() {
+            return ("Chat is off. Turn it on under Chat and alerts.".into(), DIM);
+        }
+        match &*self.chat_feed.status.lock().unwrap() {
+            Status::Joined => (format!("Reading twitch.tv/{}", crate::chat::clean_channel(&self.cfg.chat.twitch)), OK_GREEN),
+            Status::Connecting | Status::Off => ("Connecting to Twitch chat…".into(), WARN),
+            Status::Retrying(why) => (format!("{why}. Trying again…"), WARN),
+        }
+    }
+
+    fn chat_screen(&mut self, ui: &mut egui::Ui) {
+        let (mut status, color) = self.chat_status_text();
+        if !self.cfg.chat.on {
+            status = "Chat is off".into();
+        }
+        self.header(ui, "Chat and alerts", "Your Twitch chat here and on stream, and alerts for subs, gifts, raids and bits", |ui| status_pill(ui, &status, color, PANEL));
+        ui.add_space(20.0);
+        let avail = ui.available_rect_before_wrap();
+        let left = Rect::from_min_max(avail.min, Pos2::new(avail.right() - ASIDE_W - 20.0, avail.bottom()));
+        let right = Rect::from_min_max(Pos2::new(avail.right() - ASIDE_W, avail.top()), avail.max);
+
+        // Messages, newest at the bottom.
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(20).inner_margin(18).show(&mut lui, |ui| {
+            ui.set_width(left.width() - 36.0);
+            ui.set_height(left.height() - 38.0);
+            let msgs = self.chat_feed.latest(200);
+            if msgs.is_empty() {
+                ui.label(RichText::new(if self.cfg.chat.on { "No messages yet." } else { "Turn chat on to see your Twitch chat here." }).size(13.0).color(DIM));
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for m in &msgs {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = ui.available_width() - 8.0;
+                    let font = FontId::proportional(14.0);
+                    job.append(&m.name, 0.0, egui::TextFormat { font_id: heading(14.0), color: rgb(m.color), ..Default::default() });
+                    job.append(&format!("  {}", m.text), 0.0, egui::TextFormat { font_id: font, color: TEXT, ..Default::default() });
+                    ui.label(job);
+                }
+            });
+        });
+
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        egui::Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(20)
+            .inner_margin(egui::Margin { left: 22, right: 10, top: 22, bottom: 22 })
+            .show(&mut rui, |ui| {
+                ui.set_width(ASIDE_W - 34.0);
+                ui.set_height(right.height() - 46.0);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_width(ASIDE_W - 46.0);
+                    self.chat_panel(ui);
+                });
+            });
+    }
+
+    fn chat_panel(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(RichText::new("Twitch chat").font(heading(18.0)).color(TEXT));
+        dirty |= switch_row(ui, "Read my chat", &mut self.cfg.chat.on, true);
+        field_label(ui, "Channel");
+        let w = ui.available_width() - 8.0;
+        dirty |= ui.add(field(&mut self.cfg.chat.twitch, "Your Twitch name or channel link").desired_width(w)).changed();
+        ui.label(RichText::new("No login needed: Twitch lets anyone read a channel's chat. Moderators' removals are followed.").size(12.0).color(DIM));
+        ui.add_space(10.0);
+        field_label(ui, "On stream");
+        let has = self.cfg.scenes.iter().any(|s| s.overlays.iter().any(|o| o.kind == OverlayKind::Chat));
+        let program = self.cfg.program().name.clone();
+        if ui.add(egui::Button::new(RichText::new(format!("Add chat to {program}")).size(13.0).color(LABEL)).stroke(Stroke::new(1.0, FIELD_BORDER)).corner_radius(8)).clicked() {
+            let ei = self.cfg.scenes.iter().position(|s| s.id == self.cfg.scene).unwrap_or(0);
+            let sc = &mut self.cfg.scenes[ei];
+            let id = sc.overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+            sc.overlays.push(OverlayItem { id, kind: OverlayKind::Chat, x: 0.17, y: 0.62, size: 0.024, ..Default::default() });
+            self.scene_edit = sc.id;
+            self.overlay_sel = Some(id);
+            self.screen = Screen::Overlays;
+            dirty = true;
+        }
+        if has {
+            ui.label(RichText::new("Chat is in a scene already: move and size it under Scenes.").size(12.0).color(DIM));
+        }
+        ui.label(RichText::new("For YouTube, Kick or Facebook chat, add their chat popout (or a Streamlabs chat box) as a web page in Scenes.").size(12.0).color(DIM));
+        if dirty {
+            self.settings_dirty = true;
         }
     }
 
