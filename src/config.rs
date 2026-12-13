@@ -459,6 +459,8 @@ pub enum OverlayKind {
     #[default]
     Text,
     Clock,
+    /// A web page (alert box, chat widget…), see `browser`.
+    Browser,
 }
 
 /// One picture, line of text or clock over the game. Positions and sizes
@@ -484,6 +486,10 @@ pub struct OverlayItem {
     pub plate: bool,
     pub clock_24h: bool,
     pub clock_seconds: bool,
+    /// Web pages: the address, and the size the page lays itself out for.
+    pub url: String,
+    pub page_w: u32,
+    pub page_h: u32,
 }
 
 impl Default for OverlayItem {
@@ -501,6 +507,9 @@ impl Default for OverlayItem {
             plate: true,
             clock_24h: false,
             clock_seconds: false,
+            url: String::new(),
+            page_w: 800,
+            page_h: 600,
         }
     }
 }
@@ -512,7 +521,20 @@ impl OverlayItem {
             OverlayKind::Text => self.text.trim().chars().take(28).collect(),
             OverlayKind::Clock => "Clock".into(),
             OverlayKind::Image => Path::new(&self.path).file_name().and_then(|n| n.to_str()).unwrap_or("Picture").to_string(),
+            OverlayKind::Browser => {
+                let u = self.url.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+                if u.is_empty() { "Web page".into() } else { u.chars().take(28).collect() }
+            }
         }
+    }
+
+    /// Web pages: the page's size, and the size it's drawn at on the
+    /// 1920×1080 layer (`size` is its height there).
+    pub fn page(&self) -> (u32, u32, u32, u32) {
+        let (pw, ph) = (self.page_w.clamp(100, 3840), self.page_h.clamp(100, 2160));
+        let oh = ((self.size.clamp(0.02, 1.0) * 1080.0).round() as u32).max(8);
+        let ow = ((pw as f32 * oh as f32 / ph as f32).round() as u32).clamp(8, 3840);
+        (pw, ph, ow, oh)
     }
 }
 
@@ -616,6 +638,11 @@ impl Default for Scene {
 }
 
 impl Scene {
+    /// Has a web page (streams then take the layer more often).
+    pub fn has_page(&self) -> bool {
+        self.overlays.iter().any(|o| o.kind == OverlayKind::Browser)
+    }
+
     /// Something to draw on the overlay layer (a cover, or overlays).
     pub fn has_layer(&self) -> bool {
         self.cover != Cover::None || !self.overlays.is_empty()

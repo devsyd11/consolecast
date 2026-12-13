@@ -544,6 +544,8 @@ pub struct ConsoleCastApp {
     notice: Option<(String, Instant)>,
     /// Pictures, text and clocks over the game.
     overlays: Overlays,
+    /// Web pages of every scene, kept running.
+    pages: crate::browser::Pool,
     overlay_texture: Option<egui::TextureHandle>,
     overlay_seq: u64,
     /// The scene looked at and changed on the Scenes screen. In studio
@@ -622,7 +624,8 @@ impl ConsoleCastApp {
         let ctx = cc.egui_ctx.clone();
         let hub = Arc::new(Hub::new(ctx.clone()));
         let studio = Studio::new(ctx.clone(), hub.mic.clone());
-        let overlays = Overlays::start(ctx.clone());
+        let pages = crate::browser::Pool::default();
+        let overlays = Overlays::start(ctx.clone(), pages.frames());
         let hotkeys = Hotkeys::start(ctx.clone(), hub.mic.clone());
         let preview = hub.preview.clone();
         let ffmpeg = streamer::find_ffmpeg(&cfg.ffmpeg_path);
@@ -662,6 +665,7 @@ impl ConsoleCastApp {
             replay_auto_tried: false,
             notice: None,
             overlays,
+            pages,
             overlay_texture: None,
             overlay_seq: 0,
             scene_edit: 0,
@@ -869,7 +873,8 @@ impl ConsoleCastApp {
     /// The overlay layer for a stream or recording started now (none while
     /// there are no overlays, so they cost nothing).
     fn gfx_layer(&self) -> Option<streamer::Layer> {
-        self.cfg.scenes.iter().any(|s| s.has_layer()).then(|| self.overlays.layer())
+        let pages = self.cfg.scenes.iter().any(|s| s.has_page());
+        self.cfg.scenes.iter().any(|s| s.has_layer()).then(|| self.overlays.layer(pages))
     }
 
     /// The scene being changed on the Scenes screen.
@@ -1467,10 +1472,24 @@ impl ConsoleCastApp {
         for a in self.hotkeys.take_fired() {
             self.hotkey(a);
         }
+        // Every scene's web pages keep running (an alert box stays connected).
+        let pages: Vec<(crate::browser::Key, crate::browser::Page)> = self
+            .cfg
+            .scenes
+            .iter()
+            .flat_map(|sc| {
+                sc.overlays.iter().filter(|o| o.kind == OverlayKind::Browser && !o.url.trim().is_empty()).map(move |o| {
+                    let (w, h, ow, oh) = o.page();
+                    ((sc.id, o.id), crate::browser::Page { url: o.url.trim().to_string(), w, h, out: (ow, oh) })
+                })
+            })
+            .collect();
+        self.pages.sync(&pages);
         self.overlays.show(self.cfg.program(), self.cfg.overlays_hidden, self.ffmpeg.as_deref());
         if self.editing_other() && self.screen == Screen::Overlays {
             let ei = self.edit_index();
-            let ed = self.editor.get_or_insert_with(|| Overlays::start(ctx.clone()));
+            let frames = self.pages.frames();
+            let ed = self.editor.get_or_insert_with(|| Overlays::start(ctx.clone(), frames));
             ed.show(&self.cfg.scenes[ei], self.cfg.overlays_hidden, self.ffmpeg.as_deref());
             let sp = ed.sprite.lock().unwrap();
             if sp.seq != self.editor_seq && sp.w > 0 && sp.rgba.len() == (sp.w * sp.h * 4) as usize {
@@ -1645,6 +1664,7 @@ impl eframe::App for ConsoleCastApp {
         self.replace_pipeline(None);
         self.session.take();
         self.studio.shutdown();
+        self.pages.sync(&[]); // closes the page browser
     }
 }
 
@@ -5225,12 +5245,16 @@ impl ConsoleCastApp {
             if pill_button(ui, "Picture…").clicked() {
                 add = Some(OverlayKind::Image);
             }
+            if pill_button(ui, "Web page").clicked() {
+                add = Some(OverlayKind::Browser);
+            }
         });
         if let Some(kind) = add {
             let id = self.cfg.scenes[ei].overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
             let item = match kind {
                 OverlayKind::Text => Some(OverlayItem { id, kind, text: "Your text here".into(), x: 0.5, y: 0.1, size: 0.05, ..Default::default() }),
                 OverlayKind::Clock => Some(OverlayItem { id, kind, x: 0.92, y: 0.06, size: 0.04, ..Default::default() }),
+                OverlayKind::Browser => Some(OverlayItem { id, kind, x: 0.5, y: 0.3, size: 0.5, page_w: 800, page_h: 600, plate: false, ..Default::default() }),
                 OverlayKind::Image => rfd::FileDialog::new()
                     .add_filter("Picture", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
                     .set_title("Choose a picture")
@@ -5275,6 +5299,7 @@ impl ConsoleCastApp {
                             OverlayKind::Text => "TEXT",
                             OverlayKind::Clock => "CLOCK",
                             OverlayKind::Image => "PICTURE",
+                            OverlayKind::Browser => "PAGE",
                         };
                         ui.label(RichText::new(kind).size(10.0).strong().color(MUTED));
                         if ui.add(egui::Label::new(RichText::new(o.name()).size(13.0).color(TEXT)).truncate().sense(Sense::click())).clicked() {
@@ -5307,6 +5332,7 @@ impl ConsoleCastApp {
         }
 
         // The picked overlay's settings.
+        let scene_id = self.cfg.scenes[ei].id;
         if let Some(o) = self.cfg.scenes[ei].overlays.iter_mut().find(|o| Some(o.id) == self.overlay_sel) {
             ui.add_space(12.0);
             ui.separator();
@@ -5316,6 +5342,23 @@ impl ConsoleCastApp {
             if o.kind == OverlayKind::Text {
                 field_label(ui, "Text");
                 dirty |= ui.add(field(&mut o.text, "What to show").char_limit(80).desired_width(w)).changed();
+            }
+            if o.kind == OverlayKind::Browser {
+                field_label(ui, "Address");
+                dirty |= ui.add(field(&mut o.url, "https://… (an alert box or chat widget link)").desired_width(w)).changed();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Page size").size(12.0).color(LABEL));
+                    dirty |= ui.add(egui::DragValue::new(&mut o.page_w).range(100..=3840).suffix(" px")).changed();
+                    ui.label(RichText::new("×").size(12.0).color(MUTED));
+                    dirty |= ui.add(egui::DragValue::new(&mut o.page_h).range(100..=2160).suffix(" px")).changed();
+                    if link_button(ui, "Reload").clicked() {
+                        self.pages.reload((scene_id, o.id));
+                    }
+                });
+                if let Some(e) = self.pages.page_error((scene_id, o.id)) {
+                    ui.label(RichText::new(e).size(12.0).color(RED_SOFT));
+                }
+                ui.label(RichText::new("Works with Streamlabs and StreamElements alert boxes and chat widgets, and YouTube or Kick chat popouts. The page's background is see-through; its sound isn't played.").size(12.0).color(DIM));
             }
             if o.kind == OverlayKind::Image {
                 field_label(ui, "Picture");
@@ -5340,9 +5383,9 @@ impl ConsoleCastApp {
                 });
             });
             ui.spacing_mut().slider_width = w;
-            let range = if o.kind == OverlayKind::Image { 0.04..=1.0 } else { 0.02..=0.2 };
+            let range = if matches!(o.kind, OverlayKind::Image | OverlayKind::Browser) { 0.04..=1.0 } else { 0.02..=0.2 };
             dirty |= ui.add(egui::Slider::new(&mut o.size, range).show_value(false)).changed();
-            if o.kind != OverlayKind::Image {
+            if !matches!(o.kind, OverlayKind::Image | OverlayKind::Browser) {
                 field_label(ui, "Colour");
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;

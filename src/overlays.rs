@@ -5,6 +5,7 @@
 //! changes and once a second for clocks; streams take it twice a second.
 
 use crate::config::{Cover, OverlayItem, OverlayKind, Scene};
+use crate::browser::Frames;
 use crate::streamer::{Layer, Sprite, SpriteSlot};
 use eframe::egui;
 use std::collections::HashMap;
@@ -47,6 +48,8 @@ impl Backdrop {
 }
 
 struct Wanted {
+    /// The scene the items belong to (web pages are kept per scene).
+    scene: u64,
     items: Vec<OverlayItem>,
     hidden: bool,
     back: Backdrop,
@@ -59,15 +62,16 @@ pub struct Overlays {
     wanted: Arc<Mutex<Wanted>>,
     version: Arc<AtomicU64>,
     last: Option<(Vec<OverlayItem>, bool, Backdrop)>,
+    scene: u64,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Overlays {
-    pub fn start(ctx: egui::Context) -> Overlays {
+    pub fn start(ctx: egui::Context, pages: Frames) -> Overlays {
         let sprite: SpriteSlot = Arc::new(Mutex::new(Sprite::default()));
         let boxes: Boxes = Arc::new(Mutex::new(Vec::new()));
-        let wanted = Arc::new(Mutex::new(Wanted { items: Vec::new(), hidden: false, back: Backdrop::None, ffmpeg: None }));
+        let wanted = Arc::new(Mutex::new(Wanted { scene: 0, items: Vec::new(), hidden: false, back: Backdrop::None, ffmpeg: None }));
         let version = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -76,33 +80,41 @@ impl Overlays {
                 let mut cache = Cache::default();
                 let mut drawn_gen = u64::MAX;
                 let mut drawn_clock = String::new();
+                let mut drawn_pages = u64::MAX;
                 while !stop.load(Ordering::Relaxed) {
                     let g = version.load(Ordering::Relaxed);
-                    let (items, hidden, back, ffmpeg) = {
+                    let (scene, items, hidden, back, ffmpeg) = {
                         let w = wanted.lock().unwrap();
-                        (w.items.clone(), w.hidden, w.back.clone(), w.ffmpeg.clone())
+                        (w.scene, w.items.clone(), w.hidden, w.back.clone(), w.ffmpeg.clone())
                     };
                     let clock = if items.iter().any(|i| i.visible && i.kind == OverlayKind::Clock) { clock_key() } else { String::new() };
-                    if g != drawn_gen || clock != drawn_clock {
+                    let page_v = if !hidden && items.iter().any(|i| i.visible && i.kind == OverlayKind::Browser) { pages.version() } else { 0 };
+                    if g != drawn_gen || clock != drawn_clock || page_v != drawn_pages {
                         drawn_gen = g;
                         drawn_clock = clock;
-                        let (rgba, b) = render(&items, hidden, &back, ffmpeg.as_deref(), &mut cache);
+                        drawn_pages = page_v;
+                        let page = |id: u64| pages.get((scene, id));
+                        let (rgba, b) = render(&items, hidden, &back, ffmpeg.as_deref(), &mut cache, &page);
                         *boxes.lock().unwrap() = b;
                         let mut s = sprite.lock().unwrap();
                         *s = Sprite { seq: s.seq + 1, w: CANVAS.0, h: CANVAS.1, rgba: Arc::new(rgba) };
                         drop(s);
                         ctx.request_repaint();
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(20));
                 }
             })
         };
-        Overlays { sprite, boxes, wanted, version, last: None, stop, thread: Some(thread) }
+        Overlays { sprite, boxes, wanted, version, last: None, scene: 0, stop, thread: Some(thread) }
     }
 
     /// Follows the settings (cheap when nothing changed).
     /// Draws a scene: its cover, then its overlays (unless `hidden`).
     pub fn show(&mut self, scene: &Scene, hidden: bool, ffmpeg: Option<&Path>) {
+        if self.scene != scene.id {
+            self.scene = scene.id;
+            self.last = None;
+        }
         self.set(&scene.overlays, hidden, &Backdrop::of(scene), ffmpeg);
     }
 
@@ -111,13 +123,16 @@ impl Overlays {
             return;
         }
         self.last = Some((items.to_vec(), hidden, back.clone()));
-        *self.wanted.lock().unwrap() = Wanted { items: items.to_vec(), hidden, back: back.clone(), ffmpeg: ffmpeg.map(Path::to_path_buf) };
+        *self.wanted.lock().unwrap() = Wanted { scene: self.scene, items: items.to_vec(), hidden, back: back.clone(), ffmpeg: ffmpeg.map(Path::to_path_buf) };
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The layer for a stream or recording.
-    pub fn layer(&self) -> Layer {
-        Layer { size: CANVAS, fps: LAYER_FPS, rect: None, sprite: self.sprite.clone(), hidden: None }
+    /// `pages`: some scene has a web page, which moves, so the layer is
+    /// taken as often as pages are pictured.
+    pub fn layer(&self, pages: bool) -> Layer {
+        let fps = if pages { crate::browser::PAGE_FPS } else { LAYER_FPS };
+        Layer { size: CANVAS, fps, rect: None, sprite: self.sprite.clone(), hidden: None }
     }
 }
 
@@ -132,10 +147,10 @@ impl Drop for Overlays {
 
 /// A straight-alpha RGBA picture.
 #[derive(Clone)]
-struct Img {
-    w: u32,
-    h: u32,
-    rgba: Vec<u8>,
+pub struct Img {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -145,7 +160,14 @@ struct Cache {
 }
 
 /// Draws the visible overlays; returns the layer and where each one went.
-fn render(items: &[OverlayItem], hidden: bool, back: &Backdrop, ffmpeg: Option<&Path>, cache: &mut Cache) -> (Vec<u8>, Vec<(u64, [f32; 4])>) {
+fn render(
+    items: &[OverlayItem],
+    hidden: bool,
+    back: &Backdrop,
+    ffmpeg: Option<&Path>,
+    cache: &mut Cache,
+    page: &dyn Fn(u64) -> Option<Arc<Img>>,
+) -> (Vec<u8>, Vec<(u64, [f32; 4])>) {
     let (cw, ch) = CANVAS;
     let mut out = vec![0u8; (cw * ch * 4) as usize];
     let mut boxes = Vec::new();
@@ -176,12 +198,25 @@ fn render(items: &[OverlayItem], hidden: bool, back: &Backdrop, ffmpeg: Option<&
         cache.texts.clear();
     }
     for it in items.iter().filter(|i| i.visible) {
+        if it.kind == OverlayKind::Browser {
+            // Drawn where the page goes even before its first picture, so
+            // it can be found and dragged.
+            let (_, _, ow, oh) = it.page();
+            let x0 = (it.x * cw as f32 - ow as f32 / 2.0).round() as i32;
+            let y0 = (it.y * ch as f32 - oh as f32 / 2.0).round() as i32;
+            if let Some(img) = page(it.id) {
+                blit(&mut out, &img, x0 + (ow as i32 - img.w as i32) / 2, y0 + (oh as i32 - img.h as i32) / 2);
+            }
+            boxes.push((it.id, [x0 as f32, y0 as f32, ow as f32, oh as f32]));
+            continue;
+        }
         let px = (it.size.clamp(0.01, 1.0) * ch as f32).round().max(8.0) as u32;
         let img = match it.kind {
             OverlayKind::Image => {
                 let (Some(ff), false) = (ffmpeg, it.path.is_empty()) else { continue };
                 cache.images.entry((it.path.clone(), px)).or_insert_with(|| load_image(ff, &it.path, px).map(Arc::new)).clone()
             }
+            OverlayKind::Browser => continue,
             OverlayKind::Text | OverlayKind::Clock => {
                 let text = if it.kind == OverlayKind::Clock { clock_text(it.clock_24h, it.clock_seconds) } else { it.text.trim().to_string() };
                 if text.is_empty() {
@@ -445,7 +480,7 @@ mod tests {
             OverlayItem { id: 2, kind: OverlayKind::Clock, x: 0.9, y: 0.9, size: 0.04, plate: false, ..Default::default() },
             OverlayItem { id: 3, text: "hidden".into(), visible: false, ..Default::default() },
         ];
-        let (rgba, boxes) = render(&items, false, &Backdrop::None, None, &mut cache);
+        let (rgba, boxes) = render(&items, false, &Backdrop::None, None, &mut cache, &|_| None);
         assert_eq!(rgba.len(), (CANVAS.0 * CANVAS.1 * 4) as usize);
         if font().is_none() {
             return; // no system font on this machine
@@ -460,10 +495,10 @@ mod tests {
         // Away from the overlays, the layer is see-through.
         assert_eq!(rgba[at(100.0, 540.0) + 3], 0);
         // Everything hidden: nothing drawn.
-        let (rgba, boxes) = render(&items, true, &Backdrop::None, None, &mut cache);
+        let (rgba, boxes) = render(&items, true, &Backdrop::None, None, &mut cache, &|_| None);
         assert!(boxes.is_empty() && rgba.iter().all(|v| *v == 0));
         // A cover hides the whole game, under the overlays.
-        let (rgba, boxes) = render(&items, false, &Backdrop::Color([10, 20, 30]), None, &mut cache);
+        let (rgba, boxes) = render(&items, false, &Backdrop::Color([10, 20, 30]), None, &mut cache, &|_| None);
         assert_eq!(boxes.len(), 2);
         assert_eq!(&rgba[at(100.0, 540.0)..at(100.0, 540.0) + 4], &[10, 20, 30, 255]);
     }

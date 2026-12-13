@@ -142,6 +142,11 @@ delete your own. Each scene has:
 
 - Overlays: text, a clock or pictures (PNG, JPG…) over the game. Drag them on
   the preview to move them, and change size, colour and backing on the right.
+- Web pages: paste the link of a Streamlabs or StreamElements alert box or
+  chat widget, a YouTube or Kick chat popout, or any page. It shows with a
+  see-through background and moves about 10 times a second. Pages keep
+  running when their scene isn't showing, so alerts stay connected. This needs
+  Edge or Chrome installed, and pages' sounds aren't played.
 - What's behind them: the game, or a colour or picture that hides it.
 - Whether the camera shows and whether viewers hear the game.
 - An optional hotkey that switches to it from any app.
@@ -276,6 +281,7 @@ right-click it and choose **Open** the first time.
 | `src/frames.rs` | The built-in gamer frames, your own PNG frames, and the gamertag plate |
 | `src/studio.rs` | Keeps the webcam, mic and frame in step with the settings |
 | `src/source.rs` | Capture card and screen capture: H.264 frames and sound handed on like the console's |
+| `src/browser.rs` | Web page overlays: a hidden headless Edge/Chrome, pictured through its DevTools protocol |
 | `src/camfx.rs` | Green screen, colour correction and .cube LUT looks for the webcam picture |
 | `src/overlays.rs` | Draws a scene (its cover, then its text, clock and picture overlays) into one layer for the preview and every output |
 | `src/replay.rs` | Recording file names, and saving the replay buffer's pieces as one MP4 |
