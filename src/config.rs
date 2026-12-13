@@ -292,7 +292,24 @@ pub struct Config {
     /// More sounds mixed in (desktop audio through Stereo Mix, Discord…).
     pub audio_sources: Vec<AudioSource>,
     pub hotkeys: Vec<Hotkey>,
+    /// Saved setups to switch between (one per game, say).
+    pub profiles: Vec<Profile>,
+    /// The profile last used or saved; empty = none.
+    pub profile: String,
 }
+
+/// A saved setup: the parts of `Config` in `PROFILE_KEYS`, plus which
+/// platforms are on. Consoles, the PSN account and stream keys are shared
+/// by every profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct Profile {
+    pub name: String,
+    pub settings: serde_json::Value,
+}
+
+const PROFILE_KEYS: [&str; 12] = [
+    "quality", "source", "camera", "mic", "recording", "encoding", "scenes", "scene", "studio_mode", "overlays_hidden", "audio_sources", "hotkeys",
+];
 
 /// How video is encoded, for streams and recordings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1117,6 +1134,64 @@ impl Config {
         }
     }
 
+    /// What a profile saved now would hold.
+    pub fn snapshot(&self) -> serde_json::Value {
+        let all = serde_json::to_value(self).unwrap_or_default();
+        let mut m = serde_json::Map::new();
+        for k in PROFILE_KEYS {
+            if let Some(v) = all.get(k) {
+                m.insert(k.into(), v.clone());
+            }
+        }
+        let on: Vec<serde_json::Value> = self
+            .destinations
+            .iter()
+            .map(|d| serde_json::json!({ "platform": d.platform, "enabled": d.enabled, "kbps_override": d.kbps_override }))
+            .collect();
+        m.insert("destinations".into(), serde_json::Value::Array(on));
+        serde_json::Value::Object(m)
+    }
+
+    /// Saves the current setup as `name` (replacing one of that name).
+    pub fn save_profile(&mut self, name: &str) {
+        let p = Profile { name: name.to_string(), settings: self.snapshot() };
+        match self.profiles.iter_mut().find(|q| q.name == name) {
+            Some(q) => *q = p,
+            None => self.profiles.push(p),
+        }
+        self.profile = name.to_string();
+    }
+
+    /// This config with profile `name`'s setup in place.
+    pub fn with_profile(&self, name: &str) -> Option<Config> {
+        let p = self.profiles.iter().find(|p| p.name == name)?;
+        let mut all = serde_json::to_value(self).ok()?;
+        for k in PROFILE_KEYS {
+            if let Some(v) = p.settings.get(k) {
+                all[k] = v.clone();
+            }
+        }
+        if let (Some(saved), Some(dests)) = (p.settings.get("destinations").and_then(|d| d.as_array()), all.get_mut("destinations").and_then(|d| d.as_array_mut())) {
+            for d in dests.iter_mut() {
+                if let Some(s) = saved.iter().find(|s| s.get("platform") == d.get("platform")) {
+                    for k in ["enabled", "kbps_override"] {
+                        if let Some(v) = s.get(k) {
+                            d[k] = v.clone();
+                        }
+                    }
+                }
+            }
+        }
+        let mut c = serde_json::from_value::<Config>(all).ok()?.normalized();
+        c.profile = name.to_string();
+        Some(c)
+    }
+
+    /// The current setup differs from the profile it came from.
+    pub fn profile_changed(&self) -> bool {
+        self.profiles.iter().find(|p| p.name == self.profile).is_some_and(|p| p.settings != self.snapshot())
+    }
+
     /// Every hotkey: the fixed ones, then each scene's.
     pub fn all_hotkeys(&self) -> Vec<Hotkey> {
         let mut v = self.hotkeys.clone();
@@ -1215,6 +1290,29 @@ mod tests {
         // Saved and loaded again: unchanged.
         let again: Config = serde_json::from_str::<Config>(&serde_json::to_string(&c).unwrap()).unwrap().normalized();
         assert_eq!(again.scenes, c.scenes);
+    }
+
+    #[test]
+    fn profiles_keep_a_setup_but_share_keys_and_consoles() {
+        let mut c = Config::default().normalized();
+        c.destinations[0].key = "secret".into();
+        c.destinations[0].enabled = true;
+        c.quality = Quality::P720_60;
+        c.save_profile("Racing");
+        assert!(!c.profile_changed());
+        c.quality = Quality::P1080_60;
+        c.destinations[0].enabled = false;
+        c.destinations[0].key = "new key".into();
+        c.scenes[0].name = "Lobby".into();
+        assert!(c.profile_changed());
+        let r = c.with_profile("Racing").unwrap();
+        assert_eq!(r.quality, Quality::P720_60);
+        assert!(r.destinations[0].enabled);
+        assert_eq!(r.destinations[0].key, "new key", "keys aren't in profiles");
+        assert_eq!(r.scenes[0].name, "Starting soon");
+        assert_eq!((r.profile.as_str(), r.profiles.len()), ("Racing", 1));
+        assert!(!r.profile_changed());
+        assert!(c.with_profile("Nope").is_none());
     }
 
     #[test]

@@ -555,6 +555,8 @@ pub struct ConsoleCastApp {
     editor_seq: u64,
     /// A scene's name being changed.
     scene_rename: Option<u64>,
+    /// The name for a new profile.
+    profile_name: String,
     /// The overlay picked on the Overlays screen.
     overlay_sel: Option<u64>,
     /// The overlay being dragged on the preview.
@@ -667,6 +669,7 @@ impl ConsoleCastApp {
             editor_texture: None,
             editor_seq: 0,
             scene_rename: None,
+            profile_name: String::new(),
             overlay_sel: None,
             overlay_drag: None,
             cam_drag: None,
@@ -5423,7 +5426,12 @@ impl ConsoleCastApp {
     }
 
     fn settings_screen(&mut self, ui: &mut egui::Ui) {
-        self.header(ui, "Settings", "Recording, replays, encoding and hotkeys", |_| {});
+        let profile = if self.cfg.profile.is_empty() { String::new() } else { format!("Profile: {}", self.cfg.profile) };
+        self.header(ui, "Settings", "Profiles, recording, replays, encoding and hotkeys", |ui| {
+            if !profile.is_empty() {
+                status_pill(ui, &profile, ACCENT, PANEL);
+            }
+        });
         ui.add_space(20.0);
         if let Some(err) = self.error.clone() {
             if banner(ui, &err, true) {
@@ -5457,6 +5465,10 @@ impl ConsoleCastApp {
                         ui.set_width(r.width() - 46.0);
                         ui.spacing_mut().item_spacing.y = 6.0;
                         if n == 0 {
+                            self.profile_settings(ui);
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(10.0);
                             self.recording_settings(ui);
                         } else {
                             self.hotkey_settings(ui);
@@ -5467,6 +5479,91 @@ impl ConsoleCastApp {
                         }
                     });
                 });
+        }
+    }
+
+    fn profile_settings(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Profiles", "Save this setup and switch back to it later, one per game or per set of platforms. A profile keeps your scenes, camera, mic, sounds, quality, video source, recording, encoding, hotkeys and which platforms are on. Stream keys and consoles are shared.");
+        let busy = self.live || self.session.is_some() || self.recording.is_some();
+        let mut use_it = None;
+        let mut update = None;
+        let mut delete = None;
+        let changed = self.cfg.profile_changed();
+        for p in &self.cfg.profiles {
+            let current = p.name == self.cfg.profile;
+            egui::Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1.0, if current { ACCENT } else { BORDER }))
+                .corner_radius(12)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 8.0);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&p.name).size(14.0).color(TEXT)).truncate());
+                        if current {
+                            let (t, c) = if changed { ("Changed", WARN) } else { ("In use", OK_GREEN) };
+                            ui.label(RichText::new(t).size(11.0).strong().color(c));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(MUTED)).frame(false)).on_hover_text("Delete this profile").clicked() {
+                                delete = Some(p.name.clone());
+                            }
+                            if current && changed && link_button(ui, "Save changes").clicked() {
+                                update = Some(p.name.clone());
+                            }
+                            if (!current || changed) && !busy && link_button(ui, if current { "Undo changes" } else { "Use" }).clicked() {
+                                use_it = Some(p.name.clone());
+                            }
+                        });
+                    });
+                });
+            ui.add_space(2.0);
+        }
+        if self.cfg.profiles.is_empty() {
+            ui.label(RichText::new("No profiles yet.").size(12.0).color(DIM));
+        }
+        ui.add_space(4.0);
+        let mut add = false;
+        ui.horizontal(|ui| {
+            let r = ui.add(field(&mut self.profile_name, "Name, like Racing or Just chatting").char_limit(40).desired_width(ui.available_width() - 120.0));
+            add = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let can = !self.profile_name.trim().is_empty();
+            if ui.add_enabled(can, egui::Button::new(RichText::new("Save setup").size(13.0).color(if can { BG } else { DIM })).fill(if can { ACCENT } else { RAISED }).corner_radius(8).min_size(Vec2::new(100.0, 32.0))).clicked() {
+                add = true;
+            }
+        });
+        if busy {
+            ui.label(RichText::new("Stop streaming, recording and disconnect to switch profiles.").size(12.0).color(DIM));
+        }
+        let name = self.profile_name.trim().to_string();
+        if add && !name.is_empty() {
+            let existed = self.cfg.profiles.iter().any(|p| p.name == name);
+            self.cfg.save_profile(&name);
+            self.profile_name.clear();
+            self.say(if existed { format!("Profile {name} updated") } else { format!("Saved this setup as {name}") });
+            self.save();
+        }
+        if let Some(n) = update {
+            self.cfg.save_profile(&n);
+            self.say(format!("Profile {n} updated"));
+            self.save();
+        }
+        if let Some(n) = use_it {
+            if let Some(c) = self.cfg.with_profile(&n) {
+                self.cfg = c;
+                self.scene_edit = self.cfg.scene;
+                self.overlay_sel = None;
+                self.recheck_servers();
+                self.say(format!("Using profile {n}"));
+                self.save();
+            }
+        }
+        if let Some(n) = delete {
+            self.cfg.profiles.retain(|p| p.name != n);
+            if self.cfg.profile == n {
+                self.cfg.profile.clear();
+            }
+            self.save();
         }
     }
 

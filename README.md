@@ -162,6 +162,12 @@ connected:
 - **Replay** keeps the last 15 s to 2 min; **Save replay** writes them to a
   file. It can turn on by itself whenever a console connects.
 
+**Profiles.** Under **Settings**, save the whole setup (scenes, camera, mic,
+sounds, quality, video source, recording, encoding, hotkeys and which
+platforms are on) as a profile, one per game or per set of platforms, and
+switch between them with **Use**. Stream keys and consoles are shared by all
+profiles.
+
 **Hotkeys** work from any app, even while you play. Set them under
 **Settings** (the gear): mute the mic (**Ctrl + Alt + M** by
 default), save a replay (**Ctrl + Alt + S**), start / stop recording or the
