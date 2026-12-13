@@ -120,6 +120,34 @@ Settings → Privacy & Security → Local Network**.
   unmutes the mic, even from another app.
 - While live, the frame, colour and gamertag change right away; the corner
   and size apply the next time you go live.
+- Voice filters: noise gate, compressor, limiter, and bass / treble.
+- **Other sounds** mixes more audio devices into the stream, each with its own
+  volume and mute. For the computer's own sound, use Stereo Mix or VB-Cable
+  (Windows) or BlackHole (Mac).
+
+**Overlays.** Open **Overlays** (the layers in the sidebar) to put text, a
+clock or pictures (PNG, JPG…) over the game. Drag them on the preview to move
+them, and change size, colour and backing on the right. They show on the
+stream, in recordings and in replays. While live, changes show right away;
+overlays added to a stream that had none join the next time you go live.
+
+**Recording and replays.** On the Stream screen, once the console is
+connected:
+
+- **Record** saves what viewers see to an MP4 or MKV file (in
+  `Videos\ConsoleCast` unless you pick another folder), with or without going
+  live.
+- **Replay** keeps the last 15 s to 2 min; **Save replay** writes them to a
+  file. It can turn on by itself whenever a console connects.
+
+**Hotkeys** work from any app, even while you play. Set them under
+**Recording & hotkeys** (the gear): mute the mic (**Ctrl + Alt + M** by
+default), save a replay (**Ctrl + Alt + S**), start / stop recording or the
+replay buffer, and show / hide the camera or overlays.
+
+**Stats** (the bars in the sidebar) shows CPU use, the console's frame rate
+and losses, and for each platform and recording its frame rate, bitrate,
+dropped frames and speed.
 
 ### Tips
 
@@ -207,13 +235,17 @@ right-click it and choose **Open** the first time.
 | `src/chiaki.rs` | Safe Rust wrapper around the shim |
 | `src/psn.rs` | One-time PSN account ID lookup (OAuth code exchange) |
 | `src/discovery.rs` | Finds PS5s on the network (ready / rest mode) and wakes them |
-| `src/streamer.rs` | ffmpeg pipelines: the preview, and one hardware H.264 (NVENC/AMF/QSV or VideoToolbox) + AAC RTMP(S) output per platform |
+| `src/streamer.rs` | ffmpeg pipelines: the preview, and one hardware H.264 (NVENC/AMF/QSV or VideoToolbox) + AAC output per platform, recording or replay buffer, with the camera and overlay layers |
 | `src/flv.rs` | macOS: wraps the PS5's video in FLV with arrival timestamps for ffmpeg |
 | `src/h264.rs` | Reads the stream's resolution, to confirm the PS5 really sends 1080p |
 | `src/toast.rs` | Spots the PS5's "Remote Play connected" message so it stays off the stream |
 | `src/capture.rs` | Webcam and microphone through ffmpeg (DirectShow or AVFoundation), and the mic mix |
 | `src/frames.rs` | The built-in gamer frames, your own PNG frames, and the gamertag plate |
 | `src/studio.rs` | Keeps the webcam, mic and frame in step with the settings |
+| `src/overlays.rs` | Draws the text, clock and picture overlays into one layer for the preview and every output |
+| `src/replay.rs` | Recording file names, and saving the replay buffer's pieces as one MP4 |
+| `src/hotkeys.rs` | Global hotkeys (RegisterHotKey on Windows, Carbon on macOS) |
+| `src/sysstats.rs` | CPU use for the stats window |
 | `src/app.rs` | The egui window: pairing, ready and live screens |
 | `scripts/build-deps.ps1` | Windows: builds libchiaki and its C dependencies |
 | `scripts/build-deps.sh` | macOS: installs the dependencies and builds libchiaki |

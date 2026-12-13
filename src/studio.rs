@@ -3,7 +3,7 @@
 //! second for the preview and the live streams.
 
 use crate::capture::{self, Camera, Devices, Mic, MicBus, MixSettings};
-use crate::config::{CameraSettings, MicSettings};
+use crate::config::{AudioSource, CameraSettings, MicSettings};
 use crate::frames::{self, Art};
 use crate::streamer::{CamOverlay, Sprite, SpriteSlot};
 use eframe::egui;
@@ -34,7 +34,12 @@ pub struct Studio {
     applied_mic: Option<MicSettings>,
     /// The webcam / mic set-up that failed, so it isn't retried every frame.
     cam_failed: Option<(String, (u32, u32))>,
-    mic_failed: Option<(String, bool)>,
+    mic_failed: Option<(String, String)>,
+    /// Mic filters as last seen, and since when (a change restarts the
+    /// mic's ffmpeg once the settings have stayed put for a moment).
+    filters_seen: (String, Instant),
+    /// Other sounds: the ffmpeg reading each, its bus, and why it failed.
+    aux: Vec<AuxSource>,
     pub cam_error: Option<String>,
     pub mic_error: Option<String>,
     pub devices: Option<Devices>,
@@ -43,7 +48,6 @@ pub struct Studio {
 
 impl Studio {
     pub fn new(ctx: egui::Context, mic_bus: Arc<MicBus>) -> Studio {
-        start_hotkey(ctx.clone(), mic_bus.clone());
         Studio {
             ctx,
             mic_bus,
@@ -61,6 +65,8 @@ impl Studio {
             applied_mic: None,
             cam_failed: None,
             mic_failed: None,
+            filters_seen: (String::new(), Instant::now()),
+            aux: Vec::new(),
             cam_error: None,
             mic_error: None,
             devices: None,
@@ -93,6 +99,9 @@ impl Studio {
     pub fn retry(&mut self) {
         self.cam_failed = None;
         self.mic_failed = None;
+        for a in &mut self.aux {
+            a.failed = None;
+        }
         self.cam_error = None;
         self.mic_error = None;
     }
@@ -130,8 +139,18 @@ impl Studio {
         })
     }
 
+    /// Why each other sound (by position in the settings) isn't playing.
+    pub fn aux_error(&self, i: usize) -> Option<String> {
+        self.aux.get(i).and_then(|a| a.error.clone())
+    }
+
+    /// Peak level of each other sound since last asked (0..1).
+    pub fn aux_peaks(&self) -> Vec<f32> {
+        self.aux.iter().map(|a| if a.mic.is_some() { a.bus.take_peak().sqrt() } else { 0.0 }).collect()
+    }
+
     /// Brings everything in line with the settings. Called every UI frame.
-    pub fn sync(&mut self, ffmpeg: Option<&PathBuf>, cam: &CameraSettings, mic: &MicSettings) {
+    pub fn sync(&mut self, ffmpeg: Option<&PathBuf>, cam: &CameraSettings, mic: &MicSettings, sources: &[AudioSource]) {
         let done = self
             .devices_task
             .as_ref()
@@ -145,6 +164,45 @@ impl Studio {
         }
         self.sync_camera(ffmpeg, cam);
         self.sync_mic(ffmpeg, mic);
+        self.sync_aux(ffmpeg, mic, sources);
+    }
+
+    fn sync_aux(&mut self, ffmpeg: Option<&PathBuf>, mic: &MicSettings, sources: &[AudioSource]) {
+        if self.aux.len() != sources.len() {
+            self.aux.resize_with(sources.len(), AuxSource::default);
+            *self.mic_bus.aux.lock().unwrap() = self.aux.iter().map(|a| a.bus.clone()).collect();
+        }
+        for (a, src) in self.aux.iter_mut().zip(sources) {
+            a.bus.set(MixSettings { volume: src.volume, game_volume: 1.0, duck: false, delay_ms: mic.delay_ms });
+            a.bus.muted.store(src.muted, Ordering::Relaxed);
+            if let Some(m) = &a.mic {
+                if let Some(err) = m.failed() {
+                    a.error = Some(capture::friendly_device_error("audio device", &err));
+                    a.failed = Some(m.device.clone());
+                    a.mic = None;
+                }
+            }
+            if !src.enabled || src.device.is_empty() {
+                a.mic = None;
+                a.error = None;
+            } else if a.mic.as_ref().is_none_or(|m| m.device != src.device) && a.failed.as_deref() != Some(&src.device) {
+                if let Some(ffmpeg) = ffmpeg {
+                    a.mic = None;
+                    match Mic::start(ffmpeg, &src.device, "", a.bus.clone()) {
+                        Ok(m) => {
+                            a.mic = Some(m);
+                            a.error = None;
+                            a.failed = None;
+                        }
+                        Err(e) => {
+                            a.error = Some(format!("Couldn't start it: {e:#}"));
+                            a.failed = Some(src.device.clone());
+                        }
+                    }
+                }
+            }
+            a.bus.active.store(a.mic.is_some(), Ordering::Relaxed);
+        }
     }
 
     fn sync_camera(&mut self, ffmpeg: Option<&PathBuf>, cam: &CameraSettings) {
@@ -241,7 +299,7 @@ impl Studio {
         if let Some(m) = &self.mic {
             if let Some(err) = m.failed() {
                 self.mic_error = Some(capture::friendly_device_error("microphone", &err));
-                self.mic_failed = Some((m.device.clone(), m.noise_suppression));
+                self.mic_failed = Some((m.device.clone(), m.filters.clone()));
                 self.mic = None;
             }
         }
@@ -253,17 +311,22 @@ impl Studio {
             }
             return;
         }
-        let right = self.mic.as_ref().is_some_and(|m| {
-            m.device == mic.device && m.noise_suppression == mic.noise_suppression
-        });
-        if !right && self.mic_failed.as_ref() != Some(&(mic.device.clone(), mic.noise_suppression))
+        // New filters wait until the settings have stayed put for 0.4 s,
+        // so dragging a bass slider doesn't restart the mic on every step.
+        let filters = mic.filters();
+        if filters != self.filters_seen.0 {
+            self.filters_seen = (filters.clone(), Instant::now());
+        }
+        let settled = self.filters_seen.1.elapsed() > Duration::from_millis(400);
+        let right = self.mic.as_ref().is_some_and(|m| m.device == mic.device && (m.filters == filters || !settled));
+        if !right && self.mic_failed.as_ref() != Some(&(mic.device.clone(), filters.clone()))
         {
             if let Some(ffmpeg) = ffmpeg {
                 self.mic = None;
                 match Mic::start(
                     ffmpeg,
                     &mic.device,
-                    mic.noise_suppression,
+                    &filters,
                     self.mic_bus.clone(),
                 ) {
                     Ok(m) => {
@@ -273,7 +336,7 @@ impl Studio {
                     }
                     Err(e) => {
                         self.mic_error = Some(format!("Couldn't start the microphone: {e:#}"));
-                        self.mic_failed = Some((mic.device.clone(), mic.noise_suppression));
+                        self.mic_failed = Some((mic.device.clone(), filters.clone()));
                     }
                 }
             }
@@ -361,133 +424,21 @@ impl Studio {
         self.stop_compositor();
         self.camera = None;
         self.mic = None;
+        self.aux.clear();
     }
 }
 
-/// Ctrl+Alt+M (Control+Option+M on a Mac) mutes / unmutes the mic, even
-/// while ConsoleCast is in the background (you're usually looking at the
-/// TV). On Windows a real Windows hotkey, so
-/// a quick press is never missed; if another app already owns Ctrl+Alt+M,
-/// the keys are watched instead.
-fn start_hotkey(ctx: egui::Context, bus: Arc<MicBus>) {
-    #[cfg(windows)]
-    std::thread::spawn(move || {
-        #[repr(C)]
-        struct Msg {
-            hwnd: isize,
-            message: u32,
-            wparam: usize,
-            lparam: isize,
-            time: u32,
-            pt: [i32; 2],
-            private: u32,
-            _spare: [u8; 16],
-        }
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
-            fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
-            fn GetAsyncKeyState(vkey: i32) -> i16;
-        }
-        const MOD_ALT: u32 = 0x1;
-        const MOD_CONTROL: u32 = 0x2;
-        const MOD_NOREPEAT: u32 = 0x4000;
-        const WM_HOTKEY: u32 = 0x0312;
-        const VK_M: u32 = 0x4D;
-        let toggle = || {
-            let m = !bus.muted.load(Ordering::Relaxed);
-            bus.muted.store(m, Ordering::Relaxed);
-            ctx.request_repaint();
-        };
-        // SAFETY: plain Win32 calls; the message goes into a buffer larger than MSG.
-        if unsafe { RegisterHotKey(0, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_M) } != 0 {
-            let mut msg: Msg = unsafe { std::mem::zeroed() };
-            while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
-                if msg.message == WM_HOTKEY {
-                    toggle();
-                }
-            }
-            return;
-        }
-        let down = |k: i32| unsafe { GetAsyncKeyState(k) } < 0;
-        let mut was = false;
-        loop {
-            std::thread::sleep(Duration::from_millis(15));
-            let now = down(0x11) && down(0x12) && down(VK_M as i32);
-            if now && !was {
-                toggle();
-            }
-            was = now;
-        }
-    });
-    // macOS: Control+Option+M through Carbon's global hotkeys, which reach
-    // the app while it's in the background and need no permission. The
-    // handler runs on the main thread's event loop. Called once at startup,
-    // from the main thread.
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::c_void;
-        #[repr(C)]
-        struct EventTypeSpec {
-            class: u32,
-            kind: u32,
-        }
-        #[repr(C)]
-        struct EventHotKeyId {
-            signature: u32,
-            id: u32,
-        }
-        type Handler = extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
-        #[link(name = "Carbon", kind = "framework")]
-        unsafe extern "C" {
-            fn GetApplicationEventTarget() -> *mut c_void;
-            fn InstallEventHandler(
-                target: *mut c_void,
-                handler: Handler,
-                count: u32,
-                types: *const EventTypeSpec,
-                user: *mut c_void,
-                out: *mut *mut c_void,
-            ) -> i32;
-            fn RegisterEventHotKey(
-                key: u32,
-                modifiers: u32,
-                id: EventHotKeyId,
-                target: *mut c_void,
-                options: u32,
-                out: *mut *mut c_void,
-            ) -> i32;
-        }
-        const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
-        const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
-        const OPTION_KEY: u32 = 0x0800;
-        const CONTROL_KEY: u32 = 0x1000;
-        const KVK_ANSI_M: u32 = 0x2E;
-        extern "C" fn on_hotkey(_: *mut c_void, _: *mut c_void, user: *mut c_void) -> i32 {
-            // SAFETY: `user` is the leaked (Context, MicBus) pair below.
-            let (ctx, bus) = unsafe { &*(user as *const (egui::Context, Arc<MicBus>)) };
-            let m = !bus.muted.load(Ordering::Relaxed);
-            bus.muted.store(m, Ordering::Relaxed);
-            ctx.request_repaint();
-            0
-        }
-        // Lives for the whole run, like the hotkey.
-        let user = Box::into_raw(Box::new((ctx, bus))) as *mut c_void;
-        let spec = EventTypeSpec { class: K_EVENT_CLASS_KEYBOARD, kind: K_EVENT_HOT_KEY_PRESSED };
-        let id = EventHotKeyId { signature: u32::from_be_bytes(*b"CCmt"), id: 1 };
-        // SAFETY: plain Carbon calls with valid pointers; `user` is never freed.
-        unsafe {
-            let target = GetApplicationEventTarget();
-            let mut handler_ref = std::ptr::null_mut();
-            let mut hotkey_ref = std::ptr::null_mut();
-            if InstallEventHandler(target, on_hotkey, 1, &spec, user, &mut handler_ref) == 0 {
-                let r = RegisterEventHotKey(KVK_ANSI_M, CONTROL_KEY | OPTION_KEY, id, target, 0, &mut hotkey_ref);
-                if r != 0 {
-                    eprintln!("Control+Option+M is taken by another app ({r})");
-                }
-            }
-        }
+/// One other sound being read.
+struct AuxSource {
+    bus: Arc<MicBus>,
+    mic: Option<Mic>,
+    error: Option<String>,
+    /// The device that failed, so it isn't retried every frame.
+    failed: Option<String>,
+}
+
+impl Default for AuxSource {
+    fn default() -> Self {
+        AuxSource { bus: Arc::new(MicBus::default()), mic: None, error: None, failed: None }
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (ctx, bus);
 }

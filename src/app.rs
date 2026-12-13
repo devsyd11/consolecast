@@ -3,7 +3,11 @@
 
 use crate::capture::{self, MicBus};
 use crate::chiaki::{self, LogLevel, Pairing, Session, SessionEvent, SessionSink, VideoProfile};
-use crate::config::{self, CamSize, Config, Corner, FrameStyle, Platform, Quality, ACCENTS};
+use crate::config::{self, AudioSource, CamSize, Config, Corner, FrameStyle, HotkeyAction, OverlayItem, OverlayKind, Platform, Quality, RecFormat, RecQuality, RecordingSettings, ACCENTS};
+use crate::hotkeys::{self, Hotkeys};
+use crate::overlays::{self, Overlays};
+use crate::replay;
+use crate::sysstats::Cpu;
 use crate::discovery::{self, Found};
 use crate::h264;
 use crate::psn;
@@ -93,11 +97,31 @@ struct Incoming {
     last_frame: Option<Instant>,
 }
 
-/// A live ffmpeg sending to one platform (`dest` indexes `cfg.destinations`).
+/// What a live ffmpeg makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutKind {
+    /// A stream to a platform (indexes `cfg.destinations`).
+    Platform(usize),
+    /// A recording to a file.
+    Recording,
+    /// The replay buffer's pieces.
+    Replay,
+}
+
+/// A live ffmpeg fed with the console's video and audio.
 struct Output {
-    dest: usize,
+    kind: OutKind,
     name: &'static str,
     pipe: Pipeline,
+}
+
+/// A recording or the replay buffer, as the UI sees it.
+struct FileOut {
+    /// The recording's file, or the folder of replay pieces.
+    path: PathBuf,
+    since: Instant,
+    kbps: u32,
+    stats: Arc<Mutex<Stats>>,
 }
 
 /// A wake-up in progress: the task finishes once the PS5 is ready.
@@ -441,8 +465,10 @@ enum Screen {
     Pairing,
     Main,
     Studio,
+    Overlays,
     Destinations,
     Consoles,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -485,6 +511,30 @@ pub struct ConsoleCastApp {
     mic_meter: VecDeque<f32>,
     /// The streams now running were started with the camera on.
     live_cam: bool,
+    /// The streams now running carry the overlay layer.
+    live_gfx: bool,
+    recording: Option<FileOut>,
+    replay: Option<FileOut>,
+    replay_task: Option<Task<PathBuf>>,
+    /// The replay buffer was started on its own for this connection.
+    replay_auto_tried: bool,
+    /// A short good-news line (e.g. "Replay saved"), shown for a few seconds.
+    notice: Option<(String, Instant)>,
+    /// Pictures, text and clocks over the game.
+    overlays: Overlays,
+    overlay_texture: Option<egui::TextureHandle>,
+    overlay_seq: u64,
+    /// The overlay picked on the Overlays screen.
+    overlay_sel: Option<u64>,
+    /// The overlay being dragged on the preview.
+    overlay_drag: Option<u64>,
+    hotkeys: Hotkeys,
+    /// Waiting for a key combination for this action (Settings screen).
+    capturing: Option<HotkeyAction>,
+    show_stats: bool,
+    cpu: Cpu,
+    /// Level of each other sound (0..1), for its meter.
+    aux_levels: Vec<f32>,
     /// Camera / mic settings changed; saved once the mouse is let go.
     settings_dirty: bool,
     logo: Option<egui::TextureHandle>,
@@ -534,6 +584,8 @@ impl ConsoleCastApp {
         let ctx = cc.egui_ctx.clone();
         let hub = Arc::new(Hub::new(ctx.clone()));
         let studio = Studio::new(ctx.clone(), hub.mic.clone());
+        let overlays = Overlays::start(ctx.clone());
+        let hotkeys = Hotkeys::start(ctx.clone(), hub.mic.clone());
         let preview = hub.preview.clone();
         let ffmpeg = streamer::find_ffmpeg(&cfg.ffmpeg_path);
         let encoder = ffmpeg.clone().map(|f| spawn_task(&ctx, move || Ok(streamer::detect_encoder(&f))));
@@ -565,6 +617,22 @@ impl ConsoleCastApp {
             cam_seq: 0,
             mic_meter: VecDeque::from(vec![0.0; 24]),
             live_cam: false,
+            live_gfx: false,
+            recording: None,
+            replay: None,
+            replay_task: None,
+            replay_auto_tried: false,
+            notice: None,
+            overlays,
+            overlay_texture: None,
+            overlay_seq: 0,
+            overlay_sel: None,
+            overlay_drag: None,
+            hotkeys,
+            capturing: None,
+            show_stats: false,
+            cpu: Cpu::default(),
+            aux_levels: Vec::new(),
             settings_dirty: false,
             logo: None,
             ffmpeg,
@@ -678,6 +746,11 @@ impl ConsoleCastApp {
     fn disconnect(&mut self) {
         self.live = false;
         self.stop_outputs();
+        if self.recording.is_some() {
+            self.stop_recording();
+        }
+        self.stop_file_output(OutKind::Replay);
+        self.replay_auto_tried = false;
         self.replace_pipeline(None);
         self.hub.session_gen.fetch_add(1, Ordering::Relaxed); // ignore the old session from now on
         if let Some(s) = self.session.take() {
@@ -698,13 +771,174 @@ impl ConsoleCastApp {
         }
     }
 
-    /// Stops every live ffmpeg (off the UI thread: each waits for ffmpeg).
+    /// Stops the stream to every platform (off the UI thread: each waits
+    /// for ffmpeg). Recordings and the replay buffer carry on.
     fn stop_outputs(&mut self) {
-        let old = std::mem::take(&mut *self.hub.outputs.lock().unwrap());
+        self.take_outputs(|k| matches!(k, OutKind::Platform(_)));
+        self.outs.clear();
+    }
+
+    /// Takes the outputs `which` picks off the hub and stops them.
+    fn take_outputs(&self, which: impl Fn(OutKind) -> bool) {
+        let old: Vec<Output> = {
+            let mut outs = self.hub.outputs.lock().unwrap();
+            let (old, keep) = std::mem::take(&mut *outs).into_iter().partition(|o| which(o.kind));
+            *outs = keep;
+            old
+        };
         for o in old {
             std::thread::spawn(move || drop(o.pipe));
         }
-        self.outs.clear();
+    }
+
+    /// The overlay layer for a stream or recording started now (none while
+    /// there are no overlays, so they cost nothing).
+    fn gfx_layer(&self) -> Option<streamer::Layer> {
+        (!self.cfg.overlays.is_empty()).then(|| self.overlays.layer())
+    }
+
+    /// Recordings are made from the console's picture, through the encoder.
+    fn can_record(&self) -> bool {
+        self.conn() == Conn::Connected && matches!(self.encoder_ready, Some(Ok(_))) && self.ffmpeg.is_some()
+    }
+
+    fn say(&mut self, text: String) {
+        self.hub.push_log(text.clone());
+        self.notice = Some((text, Instant::now()));
+    }
+
+    /// Starts writing a recording, or the replay buffer.
+    fn start_file_output(&mut self, kind: OutKind) -> Result<(), String> {
+        let (Some(ffmpeg), Some(Ok(encoder))) = (self.ffmpeg.clone(), self.encoder_ready.clone()) else {
+            return Err("the video encoder isn't ready yet".into());
+        };
+        let rec = self.cfg.recording.clone();
+        let kbps = rec.quality.kbps(self.cfg.quality);
+        let (path, url, container, name) = match kind {
+            OutKind::Replay => {
+                let dir = replay::buffer_dir().map_err(|e| format!("{e:#}"))?;
+                let segs = streamer::Container::Segments { secs: replay::PIECE_SECS, keep: replay::pieces(rec.replay_secs) };
+                (dir.clone(), replay::pattern(&dir), segs, "Replay")
+            }
+            _ => {
+                let dir = rec.folder();
+                std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make the folder {}: {e}", dir.display()))?;
+                let file = replay::new_file(&dir, "ConsoleCast", rec.format.ext());
+                let container = match rec.format {
+                    RecFormat::Mp4 => streamer::Container::Mp4,
+                    RecFormat::Mkv => streamer::Container::Mkv,
+                };
+                (file.clone(), file.to_string_lossy().into_owned(), container, "Recording")
+            }
+        };
+        let audio = *self.hub.audio_fmt.lock().unwrap();
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let log: streamer::LogFn = {
+            let hub = self.hub.clone();
+            Arc::new(move |l| hub.push_log(format!("[{name}] {l}")))
+        };
+        let cam = self.studio.overlay(&self.cfg.camera);
+        let mode = Mode::Live { url, kbps, cam, gfx: self.gfx_layer(), container };
+        let pipe = Pipeline::start(&ffmpeg, &mode, self.cfg.quality, encoder, audio, self.preview.clone(), stats.clone(), log)
+            .map_err(|e| format!("{e:#}"))?;
+        if let Some(card) = self.slate_now(&ffmpeg) {
+            pipe.set_slate(card);
+        }
+        self.hub.outputs.lock().unwrap().push(Output { kind, name, pipe });
+        let f = FileOut { path, since: Instant::now(), kbps, stats };
+        if kind == OutKind::Replay {
+            self.replay = Some(f);
+        } else {
+            self.recording = Some(f);
+        }
+        if let Some(s) = &self.session {
+            s.request_keyframe();
+        }
+        Ok(())
+    }
+
+    /// Stops a recording or the replay buffer (no-op if it isn't running).
+    fn stop_file_output(&mut self, kind: OutKind) {
+        self.take_outputs(|k| k == kind);
+        let f = if kind == OutKind::Replay { self.replay.take() } else { self.recording.take() };
+        if let (OutKind::Replay, Some(f)) = (kind, f) {
+            replay::remove_later(f.path);
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        let Some(path) = self.recording.as_ref().map(|f| f.path.clone()) else { return };
+        self.stop_file_output(OutKind::Recording);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        self.say(format!("Recording saved: {name}"));
+    }
+
+    fn toggle_recording(&mut self) {
+        if self.recording.is_some() {
+            self.stop_recording();
+        } else if !self.can_record() {
+            self.error = Some("Connect your console first: recordings are made from its picture.".into());
+        } else {
+            match self.start_file_output(OutKind::Recording) {
+                Ok(()) => {
+                    let p = self.recording.as_ref().map(|f| f.path.display().to_string()).unwrap_or_default();
+                    self.hub.push_log(format!("Recording to {p}"));
+                }
+                Err(e) => self.error = Some(format!("Couldn't start recording: {e}")),
+            }
+        }
+    }
+
+    fn toggle_replay(&mut self) {
+        if self.replay.is_some() {
+            self.stop_file_output(OutKind::Replay);
+            self.say("Replay buffer off".into());
+        } else if !self.can_record() {
+            self.error = Some("Connect your console first: the replay buffer keeps the last moments of its picture.".into());
+        } else {
+            match self.start_file_output(OutKind::Replay) {
+                Ok(()) => self.hub.push_log(format!("Replay buffer on: keeping the last {} s", self.cfg.recording.replay_secs)),
+                Err(e) => self.error = Some(format!("Couldn't start the replay buffer: {e}")),
+            }
+        }
+    }
+
+    /// Saves the last moments from the replay buffer to a file.
+    fn save_replay(&mut self) {
+        let (Some(f), Some(ffmpeg)) = (&self.replay, self.ffmpeg.clone()) else {
+            self.error = Some("Turn on the replay buffer first: it keeps the last moments so you can save them.".into());
+            return;
+        };
+        if self.replay_task.is_some() {
+            return;
+        }
+        let dir = f.path.clone();
+        let secs = self.cfg.recording.replay_secs;
+        let out_dir = self.cfg.recording.folder();
+        self.replay_task = Some(spawn_task(&self.hub.ctx, move || {
+            let out = replay::new_file(&out_dir, "Replay", "mp4");
+            replay::save(&ffmpeg, &dir, secs, &out)?;
+            Ok(out)
+        }));
+    }
+
+    /// A global hotkey was pressed (muting the mic is already done).
+    fn hotkey(&mut self, a: HotkeyAction) {
+        self.hub.push_log(format!("Hotkey: {}", a.label()));
+        match a {
+            HotkeyAction::MuteMic => {}
+            HotkeyAction::ToggleRecording => self.toggle_recording(),
+            HotkeyAction::SaveReplay => self.save_replay(),
+            HotkeyAction::ToggleReplay => self.toggle_replay(),
+            HotkeyAction::ToggleCamera => {
+                self.cfg.camera.enabled = !self.cfg.camera.enabled;
+                self.save();
+            }
+            HotkeyAction::ToggleOverlays => {
+                self.cfg.overlays_hidden = !self.cfg.overlays_hidden;
+                self.save();
+            }
+        }
     }
 
     /// Destinations that are switched on and have what they need.
@@ -721,6 +955,7 @@ impl ConsoleCastApp {
         }
         self.stop_outputs();
         self.live_cam = self.cfg.camera.enabled;
+        self.live_gfx = !self.cfg.overlays.is_empty();
         let mut started = Vec::new();
         let mut failed = Vec::new();
         for dest in chosen {
@@ -762,7 +997,8 @@ impl ConsoleCastApp {
             Arc::new(move |l| hub.push_log(format!("[{name}] {l}")))
         };
         let cam = if self.live_cam { self.studio.overlay(&self.cfg.camera) } else { None };
-        let mode = Mode::Live { url, kbps, cam };
+        let gfx = if self.live_gfx { self.gfx_layer() } else { None };
+        let mode = Mode::Live { url, kbps, cam, gfx, container: streamer::Container::Flv };
         let pipe = Pipeline::start(&ffmpeg, &mode, self.cfg.quality, encoder, audio, self.preview.clone(), stats.clone(), log)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(card) = self.slate_now(&ffmpeg) {
@@ -770,11 +1006,11 @@ impl ConsoleCastApp {
         }
         {
             let mut outs = self.hub.outputs.lock().unwrap();
-            if let Some(i) = outs.iter().position(|o| o.dest == dest) {
+            if let Some(i) = outs.iter().position(|o| o.kind == OutKind::Platform(dest)) {
                 let old = outs.remove(i);
                 std::thread::spawn(move || drop(old.pipe));
             }
-            outs.push(Output { dest, name, pipe });
+            outs.push(Output { kind: OutKind::Platform(dest), name, pipe });
         }
         match self.outs.iter_mut().find(|o| o.dest == dest) {
             Some(o) => {
@@ -849,7 +1085,7 @@ impl ConsoleCastApp {
         let name = self.outs[idx].platform.short();
         {
             let mut outs = self.hub.outputs.lock().unwrap();
-            if let Some(i) = outs.iter().position(|o| o.dest == dest) {
+            if let Some(i) = outs.iter().position(|o| o.kind == OutKind::Platform(dest)) {
                 let old = outs.remove(i);
                 std::thread::spawn(move || drop(old.pipe));
             }
@@ -1093,6 +1329,7 @@ impl ConsoleCastApp {
             while self.meter.len() > 24 {
                 self.meter.pop_front();
             }
+            self.aux_levels = self.studio.aux_peaks();
             let mic = if self.studio.mic_live() { self.studio.mic_bus.take_peak().sqrt() } else { 0.0 };
             self.mic_meter.push_back(mic);
             while self.mic_meter.len() > 24 {
@@ -1105,8 +1342,62 @@ impl ConsoleCastApp {
             self.save();
         }
 
+        // Hotkeys and overlays follow the settings.
+        self.hotkeys.set(&self.cfg.hotkeys);
+        for a in self.hotkeys.take_fired() {
+            self.hotkey(a);
+        }
+        self.overlays.set(&self.cfg.overlays, self.cfg.overlays_hidden, self.ffmpeg.as_deref());
+        if matches!(self.screen, Screen::Main | Screen::Studio | Screen::Overlays) {
+            let sp = self.overlays.sprite.lock().unwrap();
+            if sp.seq != self.overlay_seq && sp.w > 0 && sp.rgba.len() == (sp.w * sp.h * 4) as usize {
+                self.overlay_seq = sp.seq;
+                let img = egui::ColorImage::from_rgba_unmultiplied([sp.w as usize, sp.h as usize], &sp.rgba);
+                match &mut self.overlay_texture {
+                    Some(t) => t.set(img, PREVIEW_TEXTURE),
+                    None => self.overlay_texture = Some(ctx.load_texture("overlays", img, PREVIEW_TEXTURE)),
+                }
+            }
+        }
+
+        // Recordings and the replay buffer.
+        if let Some(r) = take_task(&mut self.replay_task) {
+            match r {
+                Ok(p) => {
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                    self.say(format!("Replay saved: {name}"));
+                }
+                Err(e) => self.error = Some(format!("Couldn't save the replay: {e}")),
+            }
+        }
+        for kind in [OutKind::Recording, OutKind::Replay] {
+            let f = if kind == OutKind::Replay { &self.replay } else { &self.recording };
+            let Some(exited) = f.as_ref().and_then(|f| f.stats.lock().unwrap().exited.clone()) else { continue };
+            let what = if kind == OutKind::Replay { "The replay buffer" } else { "The recording" };
+            let why = match exited {
+                Err(m) => m.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string(),
+                Ok(()) => String::new(),
+            };
+            self.hub.push_log(format!("{what} stopped on its own: {why}"));
+            self.stop_file_output(kind);
+            self.error = Some(format!("{what} stopped unexpectedly. {why}").trim().to_string());
+        }
+        if self.cfg.recording.replay_auto && self.replay.is_none() && !self.replay_auto_tried && self.can_record() {
+            self.replay_auto_tried = true;
+            if let Err(e) = self.start_file_output(OutKind::Replay) {
+                self.hub.push_log(format!("Couldn't start the replay buffer: {e}"));
+            }
+        }
+        if self.notice.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(8)) {
+            self.notice = None;
+        }
+        if self.show_stats {
+            self.cpu.update();
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
         // Webcam and mic follow the settings; the framed webcam → texture.
-        self.studio.sync(self.ffmpeg.as_ref(), &self.cfg.camera, &self.cfg.mic);
+        self.studio.sync(self.ffmpeg.as_ref(), &self.cfg.camera, &self.cfg.mic, &self.cfg.audio_sources);
         let shows_cam = self.cfg.camera.enabled && matches!(self.screen, Screen::Main | Screen::Studio);
         if shows_cam {
             let sp = self.studio.sprite.lock().unwrap();
@@ -1145,7 +1436,7 @@ impl ConsoleCastApp {
         if self.screen == Screen::Consoles || self.scan_task.is_some() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
-        if self.session.is_some() || self.encoder.is_some() || self.net_check.is_some() || self.dest_test.is_some() || self.live || self.waking.is_some() {
+        if self.session.is_some() || self.encoder.is_some() || self.net_check.is_some() || self.dest_test.is_some() || self.live || self.waking.is_some() || self.replay_task.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
@@ -1176,6 +1467,8 @@ impl eframe::App for ConsoleCastApp {
                     Screen::Pairing => self.pairing_screen(ui),
                     Screen::Main => self.main_screen(ui),
                     Screen::Studio => self.studio_screen(ui),
+                    Screen::Overlays => self.overlays_screen(ui),
+                    Screen::Settings => self.settings_screen(ui),
                     Screen::Destinations => self.destinations_screen(ui),
                     Screen::Consoles => self.consoles_screen(ui),
                 }
@@ -1192,11 +1485,18 @@ impl eframe::App for ConsoleCastApp {
             });
             self.show_log = open;
         }
+        if self.show_stats {
+            let mut open = true;
+            egui::Window::new("Stats").open(&mut open).default_pos([SIDEBAR_W + 40.0, 380.0]).default_size([620.0, 260.0]).show(&ctx, |ui| self.stats_window(ui));
+            self.show_stats = open;
+        }
     }
 
     fn on_exit(&mut self) {
         self.live = false;
         self.stop_outputs();
+        self.stop_file_output(OutKind::Recording);
+        self.stop_file_output(OutKind::Replay);
         self.replace_pipeline(None);
         self.session.take();
         self.studio.shutdown();
@@ -1209,8 +1509,11 @@ impl eframe::App for ConsoleCastApp {
 enum Icon {
     Stream,
     Camera,
+    Layers,
     Globe,
     Gamepad,
+    Gear,
+    Chart,
     Log,
 }
 
@@ -1232,8 +1535,11 @@ impl ConsoleCastApp {
         let items = [
             (Icon::Stream, "Stream", self.screen == Screen::Main),
             (Icon::Camera, "Camera & mic", self.screen == Screen::Studio),
+            (Icon::Layers, "Overlays", self.screen == Screen::Overlays),
             (Icon::Globe, "Destinations", self.screen == Screen::Destinations),
             (Icon::Gamepad, "Consoles", matches!(self.screen, Screen::Consoles | Screen::Pairing)),
+            (Icon::Gear, "Recording & hotkeys", self.screen == Screen::Settings),
+            (Icon::Chart, "Stats", self.show_stats),
             (Icon::Log, "Log", self.show_log),
         ];
         for (i, (icon, tip, active)) in items.into_iter().enumerate() {
@@ -1243,6 +1549,10 @@ impl ConsoleCastApp {
             painter.rect_filled(r, 12.0, bg);
             let color = if active { ACCENT } else { MUTED };
             draw_icon(&painter, icon, r.center(), color);
+            if matches!(icon, Icon::Gear) && self.recording.is_some() {
+                painter.circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 5.0, RAISED);
+                painter.circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 3.5, LIVE_RED);
+            }
             if matches!(icon, Icon::Stream) && self.live {
                 painter.circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 5.0, RAISED);
                 painter.circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 3.5, Color32::from_rgb(0xEF, 0x44, 0x44));
@@ -1251,6 +1561,9 @@ impl ConsoleCastApp {
                 match icon {
                     Icon::Stream if self.cfg.pairing().is_some() => self.screen = Screen::Main,
                     Icon::Camera => self.screen = Screen::Studio,
+                    Icon::Layers => self.screen = Screen::Overlays,
+                    Icon::Gear => self.screen = Screen::Settings,
+                    Icon::Chart => self.show_stats = !self.show_stats,
                     Icon::Globe => self.screen = Screen::Destinations,
                     Icon::Gamepad => self.screen = if self.cfg.consoles.is_empty() { Screen::Pairing } else { Screen::Consoles },
                     Icon::Log => self.show_log = !self.show_log,
@@ -1279,6 +1592,7 @@ impl ConsoleCastApp {
 impl ConsoleCastApp {
     fn main_screen(&mut self, ui: &mut egui::Ui) {
         let conn = self.conn();
+        let mut rec_action = None;
         if self.live {
             let secs = self.live_since.map(|s| s.elapsed().as_secs()).unwrap_or(0);
             let (health, good) = self.health();
@@ -1291,6 +1605,8 @@ impl ConsoleCastApp {
                 status_pill(ui, &health, dot, bg);
                 ui.add_space(4.0);
                 live_pill(ui, &format!("LIVE · {}", hms(secs)));
+                ui.add_space(4.0);
+                self.record_buttons(ui, &mut rec_action);
             });
         } else {
             let ip = self.cfg.console().map(|c| c.label().to_string()).unwrap_or_default();
@@ -1311,15 +1627,29 @@ impl ConsoleCastApp {
                     Conn::Ended(None) => ("Console disconnected".to_string(), DIM),
                 };
                 status_pill(ui, &text, dot, PANEL);
+                ui.add_space(4.0);
+                self.record_buttons(ui, &mut rec_action);
             });
             if disconnect {
                 self.disconnect();
             }
         }
+        match rec_action {
+            Some(OutKind::Recording) => self.toggle_recording(),
+            Some(OutKind::Replay) => self.toggle_replay(),
+            Some(OutKind::Platform(_)) => self.save_replay(),
+            None => {}
+        }
         ui.add_space(20.0);
         if let Some(err) = self.error.clone() {
             if banner(ui, &err, true) {
                 self.error = None;
+            }
+            ui.add_space(12.0);
+        }
+        if let Some((n, _)) = self.notice.clone() {
+            if banner(ui, &n, false) {
+                self.notice = None;
             }
             ui.add_space(12.0);
         }
@@ -1420,6 +1750,9 @@ impl ConsoleCastApp {
             egui::Image::new((t.id(), pic.size()))
                 .corner_radius(if full { radius as u8 } else { 0 })
                 .paint_at(ui, pic);
+            if !self.live || self.live_gfx {
+                self.paint_overlays(ui, pic);
+            }
             self.paint_camera(ui, pic);
         } else {
             let waking = self.waking.as_ref().map(|w| (self.cfg.consoles.get(w.console).map(|c| c.label().to_string()).unwrap_or_default(), w.since.elapsed().as_secs()));
@@ -1470,6 +1803,51 @@ impl ConsoleCastApp {
                 let x = bar.right() - 14.0 - (recent.len() - i) as f32 * 6.0;
                 let r = Rect::from_min_max(Pos2::new(x, bar.center().y + 8.0 - h), Pos2::new(x + 3.0, bar.center().y + 8.0));
                 painter.rect_filled(r, 1.5, ACCENT);
+            }
+        }
+    }
+
+    /// The overlays over a 16:9 picture.
+    fn paint_overlays(&self, ui: &egui::Ui, pic: Rect) {
+        if let (Some(t), false) = (&self.overlay_texture, self.cfg.overlays.is_empty()) {
+            egui::Image::new((t.id(), pic.size())).paint_at(ui, pic);
+        }
+    }
+
+    /// Record / replay buttons for the Stream screen's header (laid out
+    /// right to left). `act` gets Recording / Replay to switch one, or
+    /// Platform to save a replay.
+    fn record_buttons(&self, ui: &mut egui::Ui, act: &mut Option<OutKind>) {
+        let can = self.can_record();
+        if let Some(f) = &self.replay {
+            let saving = self.replay_task.is_some();
+            let keys = self.cfg.hotkey(HotkeyAction::SaveReplay);
+            let tip = if keys.is_empty() { "Save the last moments to a file".to_string() } else { format!("Save the last moments to a file ({})", hotkeys::display(keys)) };
+            if dot_pill(ui, if saving { "Saving…" } else { "Save replay" }, Some(ACCENT), false, !saving).on_hover_text(tip).clicked() {
+                *act = Some(OutKind::Platform(0));
+            }
+            let held = f.since.elapsed().as_secs().min(self.cfg.recording.replay_secs as u64);
+            if dot_pill(ui, &format!("Replay · {held} s"), Some(OK_GREEN), false, true).on_hover_text("The replay buffer is on. Click to turn it off.").clicked() {
+                *act = Some(OutKind::Replay);
+            }
+        } else if dot_pill(ui, "Replay", Some(DIM), false, can)
+            .on_hover_text(format!("Keep the last {} s so you can save a great moment", self.cfg.recording.replay_secs))
+            .clicked()
+        {
+            *act = Some(OutKind::Replay);
+        }
+        match &self.recording {
+            Some(f) => {
+                let t = format!("REC {}", hms(f.since.elapsed().as_secs()));
+                if dot_pill(ui, &t, Some(LIVE_RED), true, true).on_hover_text("Stop recording").clicked() {
+                    *act = Some(OutKind::Recording);
+                }
+            }
+            None => {
+                let tip = format!("Record to a file in {}", self.cfg.recording.folder().display());
+                if dot_pill(ui, "Record", Some(LIVE_RED), false, can).on_hover_text(tip).clicked() {
+                    *act = Some(OutKind::Recording);
+                }
             }
         }
     }
@@ -2819,12 +3197,6 @@ impl ConsoleCastApp {
 const DISMISS_GLYPH: &str = if cfg!(target_os = "macos") { "×" } else { "✕" };
 
 /// The system UI font: (file, index in a .ttc collection) for body and headings.
-const MUTE_HOTKEY_HINT: &str = if cfg!(target_os = "macos") {
-    "or Control + Option + M, even from another app"
-} else {
-    "or Ctrl + Alt + M, even from another app"
-};
-
 #[cfg(windows)]
 const UI_FONTS: [(&str, u32); 2] = [("C:\\Windows\\Fonts\\segoeui.ttf", 0), ("C:\\Windows\\Fonts\\seguisb.ttf", 0)];
 /// Helvetica Neue regular (face 0) and medium (face 10). San Francisco is a
@@ -3055,7 +3427,7 @@ fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize, enabled: bool)
     let mut picked = None;
     for (i, l) in labels.iter().enumerate() {
         let r = Rect::from_min_size(Pos2::new(inner.left() + i as f32 * (w + 4.0), inner.top()), Vec2::new(w, inner.height()));
-        let resp = ui.interact(r, egui::Id::unique(("lb-seg", i)), if enabled { Sense::click() } else { Sense::hover() });
+        let resp = ui.interact(r, egui::Id::unique(("lb-seg", track.min.x as i32, track.min.y as i32, i)), if enabled { Sense::click() } else { Sense::hover() });
         let on = i == selected;
         if on {
             ui.painter().rect_filled(r, 9.0, if enabled { TEXT } else { LABEL });
@@ -3229,6 +3601,26 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
         Icon::Log => {
             for (dy, w) in [(-5.0, 16.0), (0.0, 10.0), (5.0, 13.0)] {
                 p.line_segment([c + Vec2::new(-8.0, dy), c + Vec2::new(-8.0 + w, dy)], s);
+            }
+        }
+        Icon::Layers => {
+            let top = c + Vec2::new(0.0, -2.5);
+            p.add(egui::Shape::closed_line(vec![top + Vec2::new(-9.0, 0.0), top + Vec2::new(0.0, -5.0), top + Vec2::new(9.0, 0.0), top + Vec2::new(0.0, 5.0)], s));
+            let low = c + Vec2::new(0.0, 2.5);
+            p.add(egui::Shape::line(vec![low + Vec2::new(-9.0, 0.0), low + Vec2::new(0.0, 5.0), low + Vec2::new(9.0, 0.0)], s));
+        }
+        Icon::Gear => {
+            p.circle_stroke(c, 4.0, s);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let d = Vec2::new(a.cos(), a.sin());
+                p.line_segment([c + d * 6.5, c + d * 9.5], Stroke::new(2.4, color));
+            }
+            p.circle_stroke(c, 7.0, s);
+        }
+        Icon::Chart => {
+            for (x, h) in [(-6.0f32, 6.0f32), (0.0, 14.0), (6.0, 10.0)] {
+                p.line_segment([c + Vec2::new(x, 8.0), c + Vec2::new(x, 8.0 - h)], Stroke::new(3.0, color));
             }
         }
     }
@@ -3583,7 +3975,7 @@ impl ConsoleCastApp {
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::LEFT)));
         let max_h = (left.height() - 16.0 - 150.0).max(180.0);
         let h = (left.width() * 9.0 / 16.0).min(max_h);
-        self.studio_preview(&mut lui, left.width(), h);
+        self.studio_preview(&mut lui, left.width(), h, false);
         lui.add_space(16.0);
         self.audio_cards(&mut lui, left.width());
 
@@ -3607,8 +3999,9 @@ impl ConsoleCastApp {
             });
     }
 
-    fn studio_preview(&mut self, ui: &mut egui::Ui, w: f32, h: f32) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    fn studio_preview(&mut self, ui: &mut egui::Ui, w: f32, h: f32, edit_overlays: bool) {
+        let sense = if edit_overlays { Sense::click_and_drag() } else { Sense::hover() };
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
         let painter = ui.painter_at(rect);
         let radius = 20.0;
         let pic = Rect::from_center_size(rect.center(), Vec2::new(rect.width().min(rect.height() * 16.0 / 9.0), rect.height().min(rect.width() * 9.0 / 16.0)));
@@ -3637,11 +4030,15 @@ impl ConsoleCastApp {
                 painter.text(k(0.5, 0.3), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), MUTED);
             }
         }
+        self.paint_overlays(ui, pic);
         self.paint_camera(ui, pic);
+        if edit_overlays {
+            self.edit_overlays_on(ui, &resp, pic);
+        }
         painter.rect_stroke(rect, radius, Stroke::new(1.0, FIELD_BORDER), StrokeKind::Inside);
         let scrim = Color32::from_rgba_unmultiplied(10, 10, 11, 190);
         chip(&painter, rect.left_top() + Vec2::new(16.0, 16.0), "PREVIEW · WHAT VIEWERS SEE", scrim, LABEL, false);
-        if self.cfg.camera.enabled {
+        if self.cfg.camera.enabled && !edit_overlays {
             let note = if self.studio.building() {
                 Some("Drawing the frame…")
             } else if self.cfg.camera.device.is_empty() {
@@ -3969,11 +4366,27 @@ impl ConsoleCastApp {
             if ui.add_enabled(self.cfg.mic.enabled, b).clicked() {
                 self.hub.mic.muted.store(!muted, Ordering::Relaxed);
             }
-            ui.add(egui::Label::new(RichText::new(MUTE_HOTKEY_HINT).size(12.0).color(DIM)).wrap());
+            let keys = self.cfg.hotkey(HotkeyAction::MuteMic);
+            let hint = if keys.is_empty() { "Set a mute hotkey in Recording & hotkeys".to_string() } else { format!("or {}, even from another app", hotkeys::display(keys)) };
+            ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(DIM)).wrap());
         });
         ui.add_space(4.0);
         dirty |= switch_row(ui, "Noise suppression", &mut self.cfg.mic.noise_suppression, true);
         dirty |= switch_row(ui, "Lower game audio while I talk", &mut self.cfg.mic.duck, true);
+        dirty |= switch_row(ui, "Noise gate (silence between words)", &mut self.cfg.mic.gate, true);
+        dirty |= switch_row(ui, "Compressor (evens out loud and quiet)", &mut self.cfg.mic.compressor, true);
+        dirty |= switch_row(ui, "Limiter (never too loud)", &mut self.cfg.mic.limiter, true);
+        for (label, v) in [("Bass", &mut self.cfg.mic.bass_db), ("Treble", &mut self.cfg.mic.treble_db)] {
+            ui.horizontal(|ui| {
+                field_label(ui, label);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("{:+.0} dB", *v)).size(12.0).color(MUTED));
+                });
+            });
+            ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+            dirty |= ui.add(egui::Slider::new(v, -10.0..=10.0).step_by(1.0).show_value(false)).changed();
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             field_label(ui, "Voice delay");
@@ -3989,9 +4402,658 @@ impl ConsoleCastApp {
                 .size(12.0)
                 .color(DIM),
         );
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(10.0);
+        self.other_sounds(ui, &mut dirty);
         if dirty {
             self.settings_dirty = true;
         }
+    }
+
+    /// More sounds mixed into the stream (desktop audio, a music player…).
+    fn other_sounds(&mut self, ui: &mut egui::Ui, dirty: &mut bool) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Other sounds").font(heading(20.0)).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                if link_button(ui, "+ Add").clicked() {
+                    self.cfg.audio_sources.push(AudioSource::default());
+                    self.studio.refresh_devices(self.ffmpeg.as_deref());
+                    *dirty = true;
+                }
+            });
+        });
+        let how = if cfg!(target_os = "macos") {
+            "Mix in another sound. For your Mac's own sound, install BlackHole and pick it here."
+        } else {
+            "Mix in another sound. For this PC's own sound (Discord, music), turn on Stereo Mix in Windows' sound settings, or install VB-Cable, then pick it here."
+        };
+        ui.label(RichText::new(how).size(12.0).color(DIM));
+        let devices = self.studio.devices.as_ref().map(|d| d.mics.clone());
+        let mut remove = None;
+        for i in 0..self.cfg.audio_sources.len() {
+            ui.add_space(6.0);
+            let level = self.aux_levels.get(i).copied().unwrap_or(0.0);
+            let err = self.studio.aux_error(i);
+            egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(12).inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width() - 8.0);
+                let src = &mut self.cfg.audio_sources[i];
+                ui.horizontal(|ui| {
+                    *dirty |= switch(ui, &mut src.enabled, true).changed();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(MUTED)).frame(false)).on_hover_text("Remove this sound").clicked() {
+                            remove = Some(i);
+                        }
+                        let (text, fg) = if src.muted { ("Unmute", WARN) } else { ("Mute", LABEL) };
+                        if ui.add(egui::Button::new(RichText::new(text).size(12.0).color(fg)).frame(false)).clicked() {
+                            src.muted = !src.muted;
+                            *dirty = true;
+                        }
+                    });
+                });
+                if device_picker(ui, &format!("aux-device-{i}"), &mut src.device, devices.as_deref(), "Choose a sound device") {
+                    *dirty = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = ui.available_width() - 60.0;
+                    *dirty |= ui.add(egui::Slider::new(&mut src.volume, 0.0..=2.0).show_value(false)).changed();
+                    ui.label(RichText::new(format!("{:.0}%", src.volume * 100.0)).size(12.0).color(MUTED));
+                });
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+                ui.painter().rect_filled(bar, 2.0, RAISED);
+                let mut lit = bar;
+                lit.set_width(bar.width() * level.clamp(0.0, 1.0));
+                ui.painter().rect_filled(lit, 2.0, if src.muted { DIM } else { OK_GREEN });
+                if let Some(e) = err.filter(|_| src.enabled) {
+                    ui.label(RichText::new(e).size(12.0).color(RED_SOFT));
+                }
+            });
+        }
+        if let Some(i) = remove {
+            self.cfg.audio_sources.remove(i);
+            *dirty = true;
+        }
+    }
+}
+
+/// A header pill with an optional coloured dot; red-tinted when `active`.
+fn dot_pill(ui: &mut egui::Ui, text: &str, dot: Option<Color32>, active: bool, enabled: bool) -> egui::Response {
+    let fg = if !enabled { DIM } else if active { TEXT } else { LABEL };
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.0), fg);
+    let dot_w = if dot.is_some() { 16.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + dot_w + 28.0, 36.0), if enabled { Sense::click() } else { Sense::hover() });
+    let fill = if active {
+        RED_BG
+    } else if resp.hovered() && enabled {
+        PANEL
+    } else {
+        Color32::TRANSPARENT
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 18.0, fill);
+    p.rect_stroke(rect, 18.0, Stroke::new(1.0, if active { RED_BORDER } else { FIELD_BORDER }), StrokeKind::Inside);
+    if let Some(d) = dot {
+        p.circle_filled(Pos2::new(rect.left() + 18.0, rect.center().y), 4.0, if enabled { d } else { DIM });
+    }
+    p.galley(Pos2::new(rect.left() + 14.0 + dot_w, rect.center().y - g.size().y / 2.0), g, fg);
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
+/// Opens a folder in Explorer / Finder.
+fn open_folder(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let app = if cfg!(target_os = "macos") { "open" } else { "explorer" };
+    let _ = std::process::Command::new(app).arg(dir).spawn();
+}
+
+/// Title of a section on the settings screens.
+fn section(ui: &mut egui::Ui, title: &str, sub: &str) {
+    ui.label(RichText::new(title).font(heading(20.0)).color(TEXT));
+    if !sub.is_empty() {
+        ui.label(RichText::new(sub).size(12.0).color(DIM));
+    }
+    ui.add_space(6.0);
+}
+
+const OVERLAY_COLORS: [[u8; 3]; 6] = [[0xF4, 0xF4, 0xF5], [0xC5, 0xF0, 0x4A], [0x38, 0xBD, 0xF8], [0xF4, 0x72, 0xB6], [0xFA, 0xCC, 0x15], [0xEF, 0x44, 0x44]];
+
+impl ConsoleCastApp {
+    fn overlays_screen(&mut self, ui: &mut egui::Ui) {
+        let n = self.cfg.overlays.len();
+        let shown = self.cfg.overlays.iter().filter(|o| o.visible).count();
+        let (status, dot) = if n == 0 {
+            ("No overlays yet".to_string(), DIM)
+        } else if self.cfg.overlays_hidden {
+            ("All hidden".to_string(), WARN)
+        } else {
+            (format!("{shown} of {n} showing"), OK_GREEN)
+        };
+        self.header(ui, "Overlays", "Pictures, text and a clock over your game", |ui| status_pill(ui, &status, dot, PANEL));
+        ui.add_space(20.0);
+        if let Some(err) = self.error.clone() {
+            if banner(ui, &err, true) {
+                self.error = None;
+            }
+            ui.add_space(12.0);
+        }
+        if self.live {
+            let text = if self.live_gfx || n == 0 {
+                "You're live. Changes to overlays show on the stream right away."
+            } else {
+                "You're live. Overlays join the stream next time you go live (recordings started now include them)."
+            };
+            banner(ui, text, false);
+            ui.add_space(12.0);
+        }
+
+        let avail = ui.available_rect_before_wrap();
+        let left = Rect::from_min_max(avail.min, Pos2::new(avail.right() - ASIDE_W - 20.0, avail.bottom()));
+        let right = Rect::from_min_max(Pos2::new(avail.right() - ASIDE_W, avail.top()), avail.max);
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        let h = (left.width() * 9.0 / 16.0).min((left.height() - 60.0).max(180.0));
+        self.studio_preview(&mut lui, left.width(), h, true);
+        lui.add_space(10.0);
+        lui.label(RichText::new("Drag an overlay to move it. Click one to change it on the right.").size(12.0).color(DIM));
+
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        egui::Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(20)
+            .inner_margin(egui::Margin { left: 22, right: 10, top: 22, bottom: 22 })
+            .show(&mut rui, |ui| {
+                ui.set_width(ASIDE_W - 34.0);
+                ui.set_height(right.height() - 46.0);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_width(ASIDE_W - 46.0);
+                    self.overlay_panel(ui);
+                });
+            });
+    }
+
+    fn overlay_panel(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let mut on = !self.cfg.overlays_hidden;
+        if switch_row(ui, "Show overlays", &mut on, true) {
+            self.cfg.overlays_hidden = !on;
+            dirty = true;
+        }
+        let keys = self.cfg.hotkey(HotkeyAction::ToggleOverlays);
+        if !keys.is_empty() {
+            ui.label(RichText::new(format!("{} shows / hides them from any app", hotkeys::display(keys))).size(12.0).color(DIM));
+        }
+        ui.add_space(8.0);
+        field_label(ui, "Add");
+        let mut add = None;
+        ui.horizontal(|ui| {
+            if pill_button(ui, "Text").clicked() {
+                add = Some(OverlayKind::Text);
+            }
+            if pill_button(ui, "Clock").clicked() {
+                add = Some(OverlayKind::Clock);
+            }
+            if pill_button(ui, "Picture…").clicked() {
+                add = Some(OverlayKind::Image);
+            }
+        });
+        if let Some(kind) = add {
+            let id = self.cfg.overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+            let item = match kind {
+                OverlayKind::Text => Some(OverlayItem { id, kind, text: "Your text here".into(), x: 0.5, y: 0.1, size: 0.05, ..Default::default() }),
+                OverlayKind::Clock => Some(OverlayItem { id, kind, x: 0.92, y: 0.06, size: 0.04, ..Default::default() }),
+                OverlayKind::Image => rfd::FileDialog::new()
+                    .add_filter("Picture", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                    .set_title("Choose a picture")
+                    .pick_file()
+                    .map(|p| OverlayItem { id, kind, path: p.to_string_lossy().into_owned(), x: 0.85, y: 0.25, size: 0.2, plate: false, ..Default::default() }),
+            };
+            if let Some(item) = item {
+                self.cfg.overlays.push(item);
+                self.overlay_sel = Some(id);
+                dirty = true;
+            }
+        }
+        ui.add_space(10.0);
+
+        field_label(ui, "On screen");
+        if self.cfg.overlays.is_empty() {
+            ui.label(RichText::new("Nothing yet. Add your socials, a logo or a clock.").size(12.0).color(DIM));
+        }
+        let mut remove = None;
+        let mut select = None;
+        let mut swap = None;
+        let count = self.cfg.overlays.len();
+        // Last in the list is drawn on top; the list shows the top first.
+        for i in (0..count).rev() {
+            let o = &mut self.cfg.overlays[i];
+            let sel = self.overlay_sel == Some(o.id);
+            egui::Frame::new()
+                .fill(if sel { RAISED } else { BG })
+                .stroke(Stroke::new(1.0, if sel { ACCENT } else { FIELD_BORDER }))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 8.0);
+                    ui.horizontal(|ui| {
+                        let (r, eye) = ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::click());
+                        eye_icon(ui.painter(), r.center(), if o.visible { LABEL } else { DIM }, !o.visible);
+                        if eye.on_hover_text(if o.visible { "Hide" } else { "Show" }).clicked() {
+                            o.visible = !o.visible;
+                            dirty = true;
+                        }
+                        let kind = match o.kind {
+                            OverlayKind::Text => "TEXT",
+                            OverlayKind::Clock => "CLOCK",
+                            OverlayKind::Image => "PICTURE",
+                        };
+                        ui.label(RichText::new(kind).size(10.0).strong().color(MUTED));
+                        if ui.add(egui::Label::new(RichText::new(o.name()).size(13.0).color(TEXT)).truncate().sense(Sense::click())).clicked() {
+                            select = Some(o.id);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(MUTED)).frame(false)).on_hover_text("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            if i + 1 < count && ui.add(egui::Button::new(RichText::new("Up").size(11.0).color(MUTED)).frame(false)).on_hover_text("Bring forward").clicked() {
+                                swap = Some((i, i + 1));
+                            }
+                        });
+                    });
+                });
+        }
+        if let Some(id) = select {
+            self.overlay_sel = if self.overlay_sel == Some(id) { None } else { Some(id) };
+        }
+        if let Some((a, b)) = swap {
+            self.cfg.overlays.swap(a, b);
+            dirty = true;
+        }
+        if let Some(i) = remove {
+            let o = self.cfg.overlays.remove(i);
+            if self.overlay_sel == Some(o.id) {
+                self.overlay_sel = None;
+            }
+            dirty = true;
+        }
+
+        // The picked overlay's settings.
+        if let Some(o) = self.cfg.overlays.iter_mut().find(|o| Some(o.id) == self.overlay_sel) {
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new(o.name()).font(heading(18.0)).color(TEXT));
+            let w = ui.available_width() - 8.0;
+            if o.kind == OverlayKind::Text {
+                field_label(ui, "Text");
+                dirty |= ui.add(field(&mut o.text, "What to show").char_limit(80).desired_width(w)).changed();
+            }
+            if o.kind == OverlayKind::Image {
+                field_label(ui, "Picture");
+                ui.horizontal(|ui| {
+                    path_chip(ui, &o.name());
+                    if link_button(ui, "Change…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]).pick_file() {
+                            o.path = p.to_string_lossy().into_owned();
+                            dirty = true;
+                        }
+                    }
+                });
+                if !std::path::Path::new(&o.path).exists() {
+                    ui.label(RichText::new("This picture is no longer there.").size(12.0).color(RED_SOFT));
+                }
+            }
+            ui.horizontal(|ui| {
+                field_label(ui, "Size");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("{:.0}%", o.size * 100.0)).size(12.0).color(MUTED));
+                });
+            });
+            ui.spacing_mut().slider_width = w;
+            let range = if o.kind == OverlayKind::Image { 0.04..=1.0 } else { 0.02..=0.2 };
+            dirty |= ui.add(egui::Slider::new(&mut o.size, range).show_value(false)).changed();
+            if o.kind != OverlayKind::Image {
+                field_label(ui, "Colour");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for c in OVERLAY_COLORS {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                        ui.painter().circle_filled(r.center(), 11.0, rgb(c));
+                        if o.color == c {
+                            ui.painter().circle_stroke(r.center(), 13.5, Stroke::new(2.0, TEXT));
+                        }
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && o.color != c {
+                            o.color = c;
+                            dirty = true;
+                        }
+                    }
+                });
+                dirty |= switch_row(ui, "Dark backing", &mut o.plate, true);
+            }
+            if o.kind == OverlayKind::Clock {
+                dirty |= switch_row(ui, "24-hour clock", &mut o.clock_24h, true);
+                dirty |= switch_row(ui, "Show seconds", &mut o.clock_seconds, true);
+            }
+            field_label(ui, "Place");
+            ui.horizontal_wrapped(|ui| {
+                for (label, x, y) in [("Top left", 0.12, 0.08), ("Top", 0.5, 0.08), ("Top right", 0.88, 0.08), ("Bottom left", 0.12, 0.92), ("Bottom", 0.5, 0.92), ("Bottom right", 0.88, 0.92)] {
+                    if ui.add(egui::Button::new(RichText::new(label).size(12.0).color(LABEL)).stroke(Stroke::new(1.0, FIELD_BORDER)).corner_radius(8)).clicked() {
+                        (o.x, o.y) = (x, y);
+                        dirty = true;
+                    }
+                }
+            });
+        }
+        if dirty {
+            self.settings_dirty = true;
+        }
+    }
+
+    /// Picking and dragging overlays on the preview.
+    fn edit_overlays_on(&mut self, ui: &egui::Ui, resp: &egui::Response, pic: Rect) {
+        let k = pic.width() / overlays::CANVAS.0 as f32;
+        let boxes = self.overlays.boxes.lock().unwrap().clone();
+        let to_screen = |b: [f32; 4]| Rect::from_min_size(pic.min + Vec2::new(b[0], b[1]) * k, Vec2::new(b[2], b[3]) * k);
+        let under = |p: Pos2| boxes.iter().rev().find(|(_, b)| to_screen(*b).expand(4.0).contains(p)).map(|(id, _)| *id);
+        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+        if resp.drag_started() {
+            self.overlay_drag = pointer.and_then(under);
+            if self.overlay_drag.is_some() {
+                self.overlay_sel = self.overlay_drag;
+            }
+        }
+        if let Some(id) = self.overlay_drag {
+            if resp.dragged() {
+                let d = resp.drag_delta();
+                if let Some(o) = self.cfg.overlays.iter_mut().find(|o| o.id == id) {
+                    o.x = (o.x + d.x / pic.width()).clamp(0.0, 1.0);
+                    o.y = (o.y + d.y / pic.height()).clamp(0.0, 1.0);
+                    self.settings_dirty = true;
+                }
+            }
+            if resp.drag_stopped() {
+                self.overlay_drag = None;
+            }
+        }
+        if resp.clicked() {
+            self.overlay_sel = pointer.and_then(under);
+        }
+        let hover = resp.hover_pos().and_then(under);
+        if hover.is_some() {
+            ui.ctx().set_cursor_icon(if self.overlay_drag.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        }
+        let painter = ui.painter_at(pic);
+        for (id, b) in &boxes {
+            let r = to_screen(*b).expand(3.0);
+            if Some(*id) == self.overlay_sel {
+                painter.rect_stroke(r, 4.0, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
+            } else if Some(*id) == hover {
+                painter.rect_stroke(r, 4.0, Stroke::new(1.0, LABEL), StrokeKind::Outside);
+            }
+        }
+    }
+
+    fn settings_screen(&mut self, ui: &mut egui::Ui) {
+        self.header(ui, "Recording & hotkeys", "Save your games to files, keep replays and control everything from the keyboard", |_| {});
+        ui.add_space(20.0);
+        if let Some(err) = self.error.clone() {
+            if banner(ui, &err, true) {
+                self.error = None;
+            }
+            ui.add_space(12.0);
+        }
+        if let Some((n, _)) = self.notice.clone() {
+            if banner(ui, &n, false) {
+                self.notice = None;
+            }
+            ui.add_space(12.0);
+        }
+        // A key combination being picked.
+        if let Some(a) = self.capturing {
+            let ev = ui.ctx().input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+            });
+            if let Some((key, m)) = ev {
+                if key == egui::Key::Escape {
+                    self.capturing = None;
+                } else if let Some(c) = hotkeys::Combo::from_press(key, m) {
+                    let keys = c.to_keys();
+                    for h in &mut self.cfg.hotkeys {
+                        if h.action == a {
+                            h.keys = keys.clone();
+                        } else if h.keys == keys {
+                            h.keys.clear(); // one combination, one action
+                        }
+                    }
+                    self.capturing = None;
+                    self.save();
+                }
+            }
+        }
+
+        let avail = ui.available_rect_before_wrap();
+        let col = (avail.width() - 20.0) / 2.0;
+        let left = Rect::from_min_size(avail.min, Vec2::new(col, avail.height()));
+        let right = Rect::from_min_max(Pos2::new(avail.left() + col + 20.0, avail.top()), avail.max);
+        for (n, r) in [(0, left), (1, right)] {
+            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::LEFT)));
+            egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(20)
+                .inner_margin(egui::Margin { left: 22, right: 10, top: 22, bottom: 22 })
+                .show(&mut cui, |ui| {
+                    ui.set_width(r.width() - 34.0);
+                    ui.set_height(r.height() - 46.0);
+                    egui::ScrollArea::vertical().id_salt(("settings-col", n)).auto_shrink([false, false]).show(ui, |ui| {
+                        ui.set_width(r.width() - 46.0);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        if n == 0 {
+                            self.recording_settings(ui);
+                        } else {
+                            self.hotkey_settings(ui);
+                        }
+                    });
+                });
+        }
+    }
+
+    fn recording_settings(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+        section(ui, "Recording", "A copy of what viewers see, saved on this computer. Record works with or without going live.");
+        field_label(ui, "Save to");
+        let folder = self.cfg.recording.folder();
+        ui.horizontal(|ui| {
+            path_chip(ui, &folder.display().to_string());
+        });
+        ui.horizontal(|ui| {
+            if link_button(ui, "Change…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_directory(&folder).set_title("Where should recordings go?").pick_folder() {
+                    self.cfg.recording.folder = p.to_string_lossy().into_owned();
+                    dirty = true;
+                }
+            }
+            ui.add_space(12.0);
+            if link_button(ui, "Open folder").clicked() {
+                open_folder(&folder);
+            }
+        });
+        ui.add_space(6.0);
+        field_label(ui, "Format");
+        let labels: Vec<&str> = RecFormat::ALL.iter().map(|f| f.label()).collect();
+        let cur = RecFormat::ALL.iter().position(|f| *f == self.cfg.recording.format).unwrap_or(0);
+        if let Some(i) = segmented(ui, &labels, cur, true) {
+            self.cfg.recording.format = RecFormat::ALL[i];
+            dirty = true;
+        }
+        let hint = match self.cfg.recording.format {
+            RecFormat::Mp4 => "Plays everywhere. Kept even if the computer stops suddenly.",
+            RecFormat::Mkv => "Best for video editors. Kept even if the computer stops suddenly.",
+        };
+        ui.label(RichText::new(hint).size(12.0).color(DIM));
+        ui.add_space(6.0);
+        field_label(ui, "Quality");
+        let labels: Vec<&str> = RecQuality::ALL.iter().map(|q| q.label()).collect();
+        let cur = RecQuality::ALL.iter().position(|q| *q == self.cfg.recording.quality).unwrap_or(0);
+        if let Some(i) = segmented(ui, &labels, cur, true) {
+            self.cfg.recording.quality = RecQuality::ALL[i];
+            dirty = true;
+        }
+        let q = self.cfg.recording.quality;
+        ui.label(
+            RichText::new(format!(
+                "{} Mbps at {} · about {:.1} GB an hour",
+                q.kbps(self.cfg.quality) / 1000,
+                self.cfg.quality.label(),
+                q.gb_per_hour(self.cfg.quality)
+            ))
+            .size(12.0)
+            .color(DIM),
+        );
+        if self.recording.is_some() {
+            ui.label(RichText::new("Changes apply to the next recording.").size(12.0).color(WARN));
+        }
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(10.0);
+        section(ui, "Replay buffer", "Keeps the last moments in memory, so you can save a great play after it happened.");
+        field_label(ui, "Keep the last");
+        let lens = RecordingSettings::REPLAY_LENGTHS;
+        let labels: Vec<String> = lens.iter().map(|s| if *s < 60 { format!("{s} s") } else { format!("{} min", s / 60) }).collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let cur = lens.iter().position(|s| *s == self.cfg.recording.replay_secs).unwrap_or(1);
+        if let Some(i) = segmented(ui, &labels, cur, true) {
+            self.cfg.recording.replay_secs = lens[i];
+            dirty = true;
+        }
+        dirty |= switch_row(ui, "Turn it on whenever a console connects", &mut self.cfg.recording.replay_auto, true);
+        let keys = self.cfg.hotkey(HotkeyAction::SaveReplay);
+        let how = if keys.is_empty() {
+            "Save a replay with the Save replay button on the Stream screen.".to_string()
+        } else {
+            format!("Save a replay with {} from any app, or the Save replay button on the Stream screen.", hotkeys::display(keys))
+        };
+        ui.label(RichText::new(how).size(12.0).color(DIM));
+        if self.replay.is_some() {
+            ui.label(RichText::new("The buffer is on; a new length applies once it's turned off and on again.").size(12.0).color(DIM));
+        }
+        if dirty {
+            self.save();
+        }
+    }
+
+    fn hotkey_settings(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Hotkeys", "Work from any app, even while you play. Click one and press the keys; Esc cancels.");
+        let mut clear = None;
+        let mut capture = None;
+        for h in &self.cfg.hotkeys {
+            let a = h.action;
+            egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(12).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width() - 8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(a.label()).size(13.0).color(LABEL));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !h.keys.is_empty() && ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(MUTED)).frame(false)).on_hover_text("No hotkey").clicked() {
+                            clear = Some(a);
+                        }
+                        let picking = self.capturing == Some(a);
+                        let text = if picking { "Press the keys…".to_string() } else { hotkeys::display(&h.keys) };
+                        let b = egui::Button::new(RichText::new(text).size(13.0).color(if picking { BG } else { TEXT }))
+                            .fill(if picking { ACCENT } else { RAISED })
+                            .stroke(Stroke::new(1.0, FIELD_BORDER))
+                            .corner_radius(8)
+                            .min_size(Vec2::new(120.0, 30.0));
+                        if ui.add(b).clicked() {
+                            capture = Some(a);
+                        }
+                    });
+                });
+                if self.hotkeys.taken(a) && !h.keys.is_empty() {
+                    let t = if cfg!(target_os = "macos") { "Another app uses these keys; pick others." } else { "Another app uses these keys too; both will react." };
+                    ui.label(RichText::new(t).size(12.0).color(WARN));
+                }
+            });
+            ui.add_space(2.0);
+        }
+        if let Some(a) = capture {
+            self.capturing = if self.capturing == Some(a) { None } else { Some(a) };
+        }
+        if let Some(a) = clear {
+            if let Some(h) = self.cfg.hotkeys.iter_mut().find(|h| h.action == a) {
+                h.keys.clear();
+            }
+            self.save();
+        }
+        ui.add_space(6.0);
+        let mods = if cfg!(target_os = "macos") { "Control, Option or Command" } else { "Ctrl or Alt" };
+        ui.label(RichText::new(format!("Use {mods} with a letter or number, or an F-key on its own.")).size(12.0).color(DIM));
+    }
+
+    fn stats_window(&mut self, ui: &mut egui::Ui) {
+        let inc = self.hub.incoming.lock().unwrap();
+        let console = match inc.size {
+            Some((w, h)) => format!("{w}×{h} · {:.0} fps · {:.1} lost/s", inc.fps, inc.lost_per_sec),
+            None => "not connected".into(),
+        };
+        drop(inc);
+        let lost = self.hub.frames_lost_total.load(Ordering::Relaxed);
+        let cpu = self.cpu.percent.map_or("measuring…".to_string(), |p| format!("{p:.0}%"));
+        let enc = match &self.encoder_ready {
+            Some(Ok(e)) => e.label(),
+            _ => "—".into(),
+        };
+        ui.horizontal_wrapped(|ui| {
+            for (l, v) in [("CPU", cpu), ("Console", console), ("Lost on the network", lost.to_string()), ("Encoder", enc.to_string())] {
+                ui.label(RichText::new(l).size(12.0).color(MUTED));
+                ui.label(RichText::new(v).size(13.0).strong().color(TEXT));
+                ui.add_space(14.0);
+            }
+        });
+        ui.add_space(8.0);
+        let mut rows: Vec<(String, u32, Stats, Option<String>)> = Vec::new();
+        for o in &self.outs {
+            rows.push((o.platform.short().to_string(), o.kbps, o.stats.lock().unwrap().clone(), o.ended.clone()));
+        }
+        if let Some(f) = &self.recording {
+            rows.push(("Recording".into(), f.kbps, f.stats.lock().unwrap().clone(), None));
+        }
+        if let Some(f) = &self.replay {
+            rows.push(("Replay buffer".into(), f.kbps, f.stats.lock().unwrap().clone(), None));
+        }
+        if rows.is_empty() {
+            ui.label(RichText::new("Nothing is being streamed or recorded right now.").size(13.0).color(DIM));
+            return;
+        }
+        let target_fps = self.cfg.quality.fps() as f32;
+        egui::Grid::new("stats-grid").striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
+            for h in ["Output", "Frames per second", "Bitrate (target)", "Dropped", "Repeated", "Speed"] {
+                ui.label(RichText::new(h).size(12.0).strong().color(MUTED));
+            }
+            ui.end_row();
+            for (name, kbps, s, ended) in rows {
+                ui.label(RichText::new(name).size(13.0).strong().color(TEXT));
+                if let Some(why) = ended {
+                    ui.label(RichText::new(format!("stopped: {}", why.lines().next().unwrap_or(""))).size(12.0).color(DIM));
+                    ui.end_row();
+                    continue;
+                }
+                let warn = |bad: bool| if bad { WARN } else { LABEL };
+                let settled = s.started.is_some_and(|t| t.elapsed() > Duration::from_secs(5));
+                ui.label(RichText::new(format!("{:.0}", s.fps_now)).color(warn(settled && s.fps_now < target_fps * 0.9)));
+                ui.label(RichText::new(format!("{:.1} Mbps ({:.1})", s.upload_kbps / 1000.0, kbps as f32 / 1000.0)).color(warn(settled && s.upload_kbps < kbps as f32 * 0.6)));
+                let pct = if s.frames > 0 { s.dropped as f32 * 100.0 / s.frames as f32 } else { 0.0 };
+                ui.label(RichText::new(format!("{} · {pct:.1}%", s.dropped)).color(warn(pct > 1.0)));
+                ui.label(RichText::new(s.duplicated.to_string()).color(LABEL));
+                ui.label(RichText::new(format!("{:.2}×", s.speed)).color(warn(settled && s.speed < 0.97)));
+                ui.end_row();
+            }
+        });
     }
 }
 
@@ -4113,7 +5175,7 @@ mod tests {
         // Wait for the audio format before starting ffmpeg, as the app does.
         std::thread::sleep(Duration::from_secs(3));
         let fmt = *hub.audio_fmt.lock().unwrap();
-        let pipe = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: q.upload_bitrate_kbps(), cam: None }, q, encoder, fmt, preview.clone(), stats.clone(), log).unwrap();
+        let pipe = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: q.upload_bitrate_kbps(), cam: None, gfx: None, container: streamer::Container::Flv }, q, encoder, fmt, preview.clone(), stats.clone(), log).unwrap();
         *hub.pipeline.lock().unwrap() = Some(pipe);
         println!("quality {} encoder {encoder:?} audio {fmt:?}", q.label());
 

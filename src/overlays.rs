@@ -1,0 +1,414 @@
+//! Overlays: pictures, text and clocks over the game. They are all drawn
+//! here onto one see-through 1920×1080 layer, which the preview shows and
+//! every live stream and recording lays over the game (so viewers see
+//! exactly what the preview shows). The layer is redrawn when an overlay
+//! changes and once a second for clocks; streams take it twice a second.
+
+use crate::config::{OverlayItem, OverlayKind};
+use crate::streamer::{Layer, Sprite, SpriteSlot};
+use eframe::egui;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// The layer's size: overlays are placed on a 1080p picture and scaled with
+/// the stream.
+pub const CANVAS: (u32, u32) = (1920, 1080);
+/// How often streams take the layer (it changes rarely; a clock once a second).
+pub const LAYER_FPS: u32 = 2;
+
+/// Where a visible overlay was drawn: id and (x, y, w, h) on the canvas.
+pub type Boxes = Arc<Mutex<Vec<(u64, [f32; 4])>>>;
+
+struct Wanted {
+    items: Vec<OverlayItem>,
+    hidden: bool,
+    ffmpeg: Option<PathBuf>,
+}
+
+pub struct Overlays {
+    pub sprite: SpriteSlot,
+    pub boxes: Boxes,
+    wanted: Arc<Mutex<Wanted>>,
+    version: Arc<AtomicU64>,
+    last: Option<(Vec<OverlayItem>, bool)>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Overlays {
+    pub fn start(ctx: egui::Context) -> Overlays {
+        let sprite: SpriteSlot = Arc::new(Mutex::new(Sprite::default()));
+        let boxes: Boxes = Arc::new(Mutex::new(Vec::new()));
+        let wanted = Arc::new(Mutex::new(Wanted { items: Vec::new(), hidden: false, ffmpeg: None }));
+        let version = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (sprite, boxes, wanted, version, stop) = (sprite.clone(), boxes.clone(), wanted.clone(), version.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut cache = Cache::default();
+                let mut drawn_gen = u64::MAX;
+                let mut drawn_clock = String::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let g = version.load(Ordering::Relaxed);
+                    let (items, hidden, ffmpeg) = {
+                        let w = wanted.lock().unwrap();
+                        (w.items.clone(), w.hidden, w.ffmpeg.clone())
+                    };
+                    let clock = if items.iter().any(|i| i.visible && i.kind == OverlayKind::Clock) { clock_key() } else { String::new() };
+                    if g != drawn_gen || clock != drawn_clock {
+                        drawn_gen = g;
+                        drawn_clock = clock;
+                        let (rgba, b) = render(&items, hidden, ffmpeg.as_deref(), &mut cache);
+                        *boxes.lock().unwrap() = b;
+                        let mut s = sprite.lock().unwrap();
+                        *s = Sprite { seq: s.seq + 1, w: CANVAS.0, h: CANVAS.1, rgba: Arc::new(rgba) };
+                        drop(s);
+                        ctx.request_repaint();
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+        Overlays { sprite, boxes, wanted, version, last: None, stop, thread: Some(thread) }
+    }
+
+    /// Follows the settings (cheap when nothing changed).
+    pub fn set(&mut self, items: &[OverlayItem], hidden: bool, ffmpeg: Option<&Path>) {
+        if self.last.as_ref().is_some_and(|(i, h)| i.as_slice() == items && *h == hidden) {
+            return;
+        }
+        self.last = Some((items.to_vec(), hidden));
+        *self.wanted.lock().unwrap() = Wanted { items: items.to_vec(), hidden, ffmpeg: ffmpeg.map(Path::to_path_buf) };
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The layer for a stream or recording.
+    pub fn layer(&self) -> Layer {
+        Layer { size: CANVAS, fps: LAYER_FPS, corner: None, sprite: self.sprite.clone() }
+    }
+}
+
+impl Drop for Overlays {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// A straight-alpha RGBA picture.
+#[derive(Clone)]
+struct Img {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Cache {
+    images: HashMap<(String, u32), Option<Arc<Img>>>,
+    texts: HashMap<(String, u32, [u8; 3]), Option<Arc<Img>>>,
+}
+
+/// Draws the visible overlays; returns the layer and where each one went.
+fn render(items: &[OverlayItem], hidden: bool, ffmpeg: Option<&Path>, cache: &mut Cache) -> (Vec<u8>, Vec<(u64, [f32; 4])>) {
+    let (cw, ch) = CANVAS;
+    let mut out = vec![0u8; (cw * ch * 4) as usize];
+    let mut boxes = Vec::new();
+    if hidden {
+        return (out, boxes);
+    }
+    // Pictures kept a little while after they're no longer used.
+    if cache.texts.len() > 64 {
+        cache.texts.clear();
+    }
+    for it in items.iter().filter(|i| i.visible) {
+        let px = (it.size.clamp(0.01, 1.0) * ch as f32).round().max(8.0) as u32;
+        let img = match it.kind {
+            OverlayKind::Image => {
+                let (Some(ff), false) = (ffmpeg, it.path.is_empty()) else { continue };
+                cache.images.entry((it.path.clone(), px)).or_insert_with(|| load_image(ff, &it.path, px).map(Arc::new)).clone()
+            }
+            OverlayKind::Text | OverlayKind::Clock => {
+                let text = if it.kind == OverlayKind::Clock { clock_text(it.clock_24h, it.clock_seconds) } else { it.text.trim().to_string() };
+                if text.is_empty() {
+                    continue;
+                }
+                cache.texts.entry((text.clone(), px, it.color)).or_insert_with(|| text_image(&text, px, it.color).map(Arc::new)).clone()
+            }
+        };
+        let Some(img) = img else { continue };
+        let pad = if it.kind == OverlayKind::Image || !it.plate { 0 } else { (px as f32 * 0.45) as u32 };
+        let (bw, bh) = (img.w + pad * 2, img.h + pad * 2);
+        let x0 = (it.x * cw as f32 - bw as f32 / 2.0).round() as i32;
+        let y0 = (it.y * ch as f32 - bh as f32 / 2.0).round() as i32;
+        if pad > 0 {
+            plate(&mut out, x0, y0, bw, bh, pad as f32 * 0.9);
+        }
+        blit(&mut out, &img, x0 + pad as i32, y0 + pad as i32);
+        boxes.push((it.id, [x0 as f32, y0 as f32, bw as f32, bh as f32]));
+    }
+    (out, boxes)
+}
+
+/// "Over" for straight alpha: `src` at (x, y) onto the canvas.
+fn blit(out: &mut [u8], src: &Img, x: i32, y: i32) {
+    let (cw, ch) = (CANVAS.0 as i32, CANVAS.1 as i32);
+    for sy in 0..src.h as i32 {
+        let dy = y + sy;
+        if dy < 0 || dy >= ch {
+            continue;
+        }
+        for sx in 0..src.w as i32 {
+            let dx = x + sx;
+            if dx < 0 || dx >= cw {
+                continue;
+            }
+            let s = ((sy as u32 * src.w + sx as u32) * 4) as usize;
+            let sa = src.rgba[s + 3] as f32 / 255.0;
+            if sa <= 0.0 {
+                continue;
+            }
+            let d = ((dy * cw + dx) * 4) as usize;
+            put(out, d, [src.rgba[s], src.rgba[s + 1], src.rgba[s + 2]], sa);
+        }
+    }
+}
+
+fn put(out: &mut [u8], d: usize, c: [u8; 3], sa: f32) {
+    let da = out[d + 3] as f32 / 255.0;
+    let oa = sa + da * (1.0 - sa);
+    if oa <= 0.0 {
+        return;
+    }
+    for k in 0..3 {
+        let v = (c[k] as f32 * sa + out[d + k] as f32 * da * (1.0 - sa)) / oa;
+        out[d + k] = v.round().clamp(0.0, 255.0) as u8;
+    }
+    out[d + 3] = (oa * 255.0).round() as u8;
+}
+
+/// A dark rounded plate behind text, so it reads on any game.
+fn plate(out: &mut [u8], x: i32, y: i32, w: u32, h: u32, r: f32) {
+    let (cw, ch) = (CANVAS.0 as i32, CANVAS.1 as i32);
+    let r = r.min(h as f32 / 2.0);
+    for py in 0..h as i32 {
+        let dy = y + py;
+        if dy < 0 || dy >= ch {
+            continue;
+        }
+        for px in 0..w as i32 {
+            let dx = x + px;
+            if dx < 0 || dx >= cw {
+                continue;
+            }
+            // Distance outside the rounded corner, for a soft edge.
+            let qx = (px as f32 + 0.5 - w as f32 / 2.0).abs() - (w as f32 / 2.0 - r);
+            let qy = (py as f32 + 0.5 - h as f32 / 2.0).abs() - (h as f32 / 2.0 - r);
+            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() - r;
+            let a = (0.5 - d).clamp(0.0, 1.0) * 0.62;
+            if a > 0.0 {
+                put(out, ((dy * cw + dx) * 4) as usize, [0x0A, 0x0A, 0x0B], a);
+            }
+        }
+    }
+}
+
+fn font() -> Option<&'static (Vec<u8>, u32)> {
+    static FONT: OnceLock<Option<(Vec<u8>, u32)>> = OnceLock::new();
+    FONT.get_or_init(|| crate::frames::BOLD_FONTS.iter().find_map(|(p, i)| std::fs::read(p).ok().map(|d| (d, *i))))
+        .as_ref()
+}
+
+/// One line of text, `px` tall (cap height to descender), in `color`.
+fn text_image(text: &str, px: u32, color: [u8; 3]) -> Option<Img> {
+    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+    let (data, index) = font()?;
+    let font = FontRef::try_from_slice_and_index(data, *index).ok()?;
+    let scale = PxScale::from(px as f32);
+    let sf = font.as_scaled(scale);
+    let text: String = text.chars().filter(|c| !c.is_control()).take(120).collect();
+    let mut width = 0.0f32;
+    let mut prev = None;
+    for c in text.chars() {
+        let id = sf.glyph_id(c);
+        if let Some(p) = prev {
+            width += sf.kern(p, id);
+        }
+        width += sf.h_advance(id);
+        prev = Some(id);
+    }
+    let w = (width.ceil() as u32 + 2).min(CANVAS.0 * 2);
+    let h = ((sf.ascent() - sf.descent()).ceil() as u32 + 2).max(1);
+    if w <= 2 {
+        return None;
+    }
+    let mut cov = vec![0f32; (w * h) as usize];
+    let mut x = 1.0;
+    let mut prev = None;
+    for c in text.chars() {
+        let id = sf.glyph_id(c);
+        if let Some(p) = prev {
+            x += sf.kern(p, id);
+        }
+        prev = Some(id);
+        let g = id.with_scale_and_position(scale, ab_glyph::point(x, 1.0 + sf.ascent()));
+        x += sf.h_advance(id);
+        let Some(o) = font.outline_glyph(g) else { continue };
+        let b = o.px_bounds();
+        o.draw(|gx, gy, v| {
+            let (px_, py_) = (b.min.x as i64 + gx as i64, b.min.y as i64 + gy as i64);
+            if px_ >= 0 && py_ >= 0 && (px_ as u32) < w && (py_ as u32) < h {
+                let i = (py_ as u32 * w + px_ as u32) as usize;
+                cov[i] = cov[i].max(v.clamp(0.0, 1.0));
+            }
+        });
+    }
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for a in cov {
+        rgba.extend_from_slice(&[color[0], color[1], color[2], (a * 255.0).round() as u8]);
+    }
+    Some(Img { w, h, rgba })
+}
+
+/// Reads a picture through ffmpeg, `h` pixels tall (width keeps its shape).
+fn load_image(ffmpeg: &Path, path: &str, h: u32) -> Option<Img> {
+    let mut c = Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let out = c
+        .args(["-hide_banner", "-loglevel", "error", "-i", path])
+        .args(["-frames:v", "1", "-vf", &format!("scale=-1:{h}:flags=lanczos"), "-pix_fmt", "rgba", "-c:v", "pam", "-f", "image2pipe", "pipe:1"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    parse_pam(&out.stdout)
+}
+
+/// An RGBA PAM file (what ffmpeg's `pam` encoder writes).
+fn parse_pam(data: &[u8]) -> Option<Img> {
+    let end = data.windows(7).position(|w| w == b"ENDHDR\n")? + 7;
+    let head = std::str::from_utf8(&data[..end]).ok()?;
+    let field = |k: &str| head.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse::<u32>().ok());
+    let (w, h, depth) = (field("WIDTH ")?, field("HEIGHT ")?, field("DEPTH ")?);
+    if depth != 4 || data.len() < end + (w * h * 4) as usize {
+        return None;
+    }
+    Some(Img { w, h, rgba: data[end..end + (w * h * 4) as usize].to_vec() })
+}
+
+/// The local time of day.
+fn local_time() -> (u32, u32, u32) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            dow: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            ms: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(t: *mut SystemTime);
+        }
+        let mut t = SystemTime::default();
+        // SAFETY: fills the struct it's given.
+        unsafe { GetLocalTime(&mut t) };
+        (t.hour as u32, t.minute as u32, t.second as u32)
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: localtime_r writes into the tm it's given.
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&now, &mut tm);
+            (tm.tm_hour as u32, tm.tm_min as u32, tm.tm_sec as u32)
+        }
+    }
+}
+
+fn clock_text(h24: bool, seconds: bool) -> String {
+    let (h, m, s) = local_time();
+    let sec = if seconds { format!(":{s:02}") } else { String::new() };
+    if h24 {
+        format!("{h:02}:{m:02}{sec}")
+    } else {
+        let (h12, ampm) = match h {
+            0 => (12, "AM"),
+            1..=11 => (h, "AM"),
+            12 => (12, "PM"),
+            _ => (h - 12, "PM"),
+        };
+        format!("{h12}:{m:02}{sec} {ampm}")
+    }
+}
+
+/// Changes whenever any clock's text could change.
+fn clock_key() -> String {
+    let (h, m, s) = local_time();
+    format!("{h}:{m}:{s}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_and_clock_overlays_are_drawn_where_asked() {
+        let mut cache = Cache::default();
+        let items = vec![
+            OverlayItem { id: 1, text: "Follow @ProGamer".into(), x: 0.5, y: 0.1, size: 0.05, ..Default::default() },
+            OverlayItem { id: 2, kind: OverlayKind::Clock, x: 0.9, y: 0.9, size: 0.04, plate: false, ..Default::default() },
+            OverlayItem { id: 3, text: "hidden".into(), visible: false, ..Default::default() },
+        ];
+        let (rgba, boxes) = render(&items, false, None, &mut cache);
+        assert_eq!(rgba.len(), (CANVAS.0 * CANVAS.1 * 4) as usize);
+        if font().is_none() {
+            return; // no system font on this machine
+        }
+        assert_eq!(boxes.len(), 2, "hidden items aren't drawn");
+        let [x, y, w, h] = boxes[0].1;
+        assert!((x + w / 2.0 - 960.0).abs() < 2.0 && (y + h / 2.0 - 108.0).abs() < 2.0, "{x},{y},{w},{h}");
+        // The plate makes the middle of the text box dark and mostly opaque.
+        let at = |x: f32, y: f32| ((y as u32 * CANVAS.0 + x as u32) * 4) as usize;
+        let i = at(x + 4.0, y + h / 2.0);
+        assert!(rgba[i + 3] > 120 && rgba[i] < 40, "{:?}", &rgba[i..i + 4]);
+        // Away from the overlays, the layer is see-through.
+        assert_eq!(rgba[at(100.0, 540.0) + 3], 0);
+        // Everything hidden: nothing drawn.
+        let (rgba, boxes) = render(&items, true, None, &mut cache);
+        assert!(boxes.is_empty() && rgba.iter().all(|v| *v == 0));
+    }
+
+    #[test]
+    fn clock_reads_like_a_clock() {
+        let t = clock_text(false, false);
+        assert!(t.ends_with("AM") || t.ends_with("PM"), "{t}");
+        assert_eq!(clock_text(true, true).len(), 8);
+    }
+
+    #[test]
+    fn pam_pictures_are_read() {
+        let mut d = b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
+        d.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let img = parse_pam(&d).unwrap();
+        assert_eq!((img.w, img.h, img.rgba.len()), (2, 1, 8));
+    }
+}

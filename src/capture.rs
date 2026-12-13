@@ -301,6 +301,9 @@ pub struct MicBus {
     /// Smoothed level for the talking glow (f32 bits, 0..1).
     level: AtomicU32,
     warned_format: AtomicBool,
+    /// Other sounds (desktop audio, Discord…), each read into its own bus
+    /// and mixed in at its own volume after the same voice delay.
+    pub aux: Mutex<Vec<Arc<MicBus>>>,
 }
 
 const RATE: usize = 48_000;
@@ -322,6 +325,7 @@ impl Default for MicBus {
             peak: AtomicU32::new(0),
             level: AtomicU32::new(0),
             warned_format: AtomicBool::new(false),
+            aux: Mutex::new(Vec::new()),
         }
     }
 }
@@ -375,7 +379,9 @@ impl MicBus {
     pub fn mix(&self, game: &[i16], fmt: (u32, u32)) -> Option<Vec<i16>> {
         let s = *self.settings.lock().unwrap();
         let active = self.active.load(Ordering::Relaxed);
-        if !active && (s.game_volume - 1.0).abs() < 0.001 {
+        let aux: Vec<Arc<MicBus>> =
+            self.aux.lock().unwrap().iter().filter(|a| a.active.load(Ordering::Relaxed)).cloned().collect();
+        if !active && aux.is_empty() && (s.game_volume - 1.0).abs() < 0.001 {
             return None;
         }
         let fits = fmt == (2, RATE as u32);
@@ -408,15 +414,42 @@ impl MicBus {
         *duck += (target - *duck) * if target < *duck { 0.35 } else { 0.03 };
         let gg = s.game_volume * *duck;
         let mv = if muted { 0.0 } else { s.volume };
-        Some(
-            game.iter()
-                .enumerate()
-                .map(|(i, g)| {
-                    let m = mic.get(i).copied().unwrap_or(0) as f32 * mv;
-                    (*g as f32 * gg + m).clamp(-32768.0, 32767.0) as i16
-                })
-                .collect(),
-        )
+        drop(duck);
+        let mut out: Vec<i16> = game
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let m = mic.get(i).copied().unwrap_or(0) as f32 * mv;
+                (*g as f32 * gg + m).clamp(-32768.0, 32767.0) as i16
+            })
+            .collect();
+        if fits {
+            for a in &aux {
+                a.add_into(&mut out, s.delay_ms);
+            }
+        }
+        Some(out)
+    }
+
+    /// Mixes this (other) sound into `out` at its own volume, `delay_ms`
+    /// late like the voice. Waits (adds nothing) until enough is queued.
+    fn add_into(&self, out: &mut [i16], delay_ms: u32) {
+        let s = *self.settings.lock().unwrap();
+        let n = out.len();
+        // At least 40 ms queued, so uneven arrival never leaves gaps.
+        let delay = ((delay_ms.max(40)) as usize * RATE / 1000) * 2;
+        let mut b = self.buf.lock().unwrap();
+        if b.len() > delay + n + RATE / 5 {
+            let extra = b.len() - (delay + n);
+            b.drain(..extra);
+        }
+        if b.len() < delay + n {
+            return;
+        }
+        let v = if self.muted.load(Ordering::Relaxed) { 0.0 } else { s.volume };
+        for (o, x) in out.iter_mut().zip(b.drain(..n)) {
+            *o = (*o as f32 + x as f32 * v).clamp(-32768.0, 32767.0) as i16;
+        }
     }
 }
 
@@ -426,14 +459,15 @@ pub struct Mic {
     threads: Vec<JoinHandle<()>>,
     pub error: Arc<Mutex<Option<String>>>,
     pub device: String,
-    pub noise_suppression: bool,
+    /// The ffmpeg audio filters it runs with (see `MicSettings::filters`).
+    pub filters: String,
 }
 
 impl Mic {
     pub fn start(
         ffmpeg: &Path,
         device: &str,
-        noise_suppression: bool,
+        filters: &str,
         bus: Arc<MicBus>,
     ) -> anyhow::Result<Mic> {
         let mut c = command(ffmpeg);
@@ -444,8 +478,8 @@ impl Mic {
             c.args(["-f", "dshow", "-audio_buffer_size", "20", "-i"]).arg(format!("audio={device}"));
         }
         c.arg("-vn");
-        if noise_suppression {
-            c.args(["-af", "highpass=f=80,afftdn=nf=-25"]);
+        if !filters.is_empty() {
+            c.args(["-af", filters]);
         }
         c.args(["-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"]);
         let mut child = c
@@ -474,7 +508,7 @@ impl Mic {
             threads: vec![reader, errs],
             error,
             device: device.to_string(),
-            noise_suppression,
+            filters: filters.to_string(),
         })
     }
 
@@ -571,7 +605,7 @@ Error opening input file dummy."#;
             .find(|d| d.name == name)
             .expect("that microphone");
         let bus = Arc::new(MicBus::default());
-        let mic = Mic::start(&ffmpeg, &dev.id, true, bus.clone()).unwrap();
+        let mic = Mic::start(&ffmpeg, &dev.id, "highpass=f=80,afftdn=nf=-25", bus.clone()).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(2));
         assert!(mic.failed().is_none(), "{:?}", mic.failed());
         let queued = bus.buf.lock().unwrap().len();

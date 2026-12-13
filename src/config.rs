@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Quality {
@@ -265,6 +265,228 @@ pub struct Config {
     pub ffmpeg_path: String,
     pub camera: CameraSettings,
     pub mic: MicSettings,
+    pub recording: RecordingSettings,
+    /// Pictures, text and clocks over the game.
+    pub overlays: Vec<OverlayItem>,
+    /// All overlays hidden at once (the "Overlays on stream" switch).
+    pub overlays_hidden: bool,
+    /// More sounds mixed in (desktop audio through Stereo Mix, Discord…).
+    pub audio_sources: Vec<AudioSource>,
+    pub hotkeys: Vec<Hotkey>,
+}
+
+/// Recording to a file and the replay buffer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingSettings {
+    /// Where recordings and replays go; empty = Videos\ConsoleCast.
+    pub folder: String,
+    pub format: RecFormat,
+    pub quality: RecQuality,
+    /// How much the replay buffer keeps, in seconds.
+    pub replay_secs: u32,
+    /// Start the replay buffer whenever a console connects.
+    pub replay_auto: bool,
+}
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        RecordingSettings { folder: String::new(), format: RecFormat::Mp4, quality: RecQuality::High, replay_secs: 30, replay_auto: false }
+    }
+}
+
+impl RecordingSettings {
+    pub const REPLAY_LENGTHS: [u32; 4] = [15, 30, 60, 120];
+
+    pub fn folder(&self) -> PathBuf {
+        if !self.folder.trim().is_empty() {
+            return PathBuf::from(self.folder.trim());
+        }
+        dirs::video_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from(".")).join("ConsoleCast")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RecFormat {
+    #[default]
+    Mp4,
+    Mkv,
+}
+
+impl RecFormat {
+    pub const ALL: [RecFormat; 2] = [RecFormat::Mp4, RecFormat::Mkv];
+    pub fn label(self) -> &'static str {
+        match self {
+            RecFormat::Mp4 => "MP4",
+            RecFormat::Mkv => "MKV",
+        }
+    }
+    pub fn ext(self) -> &'static str {
+        match self {
+            RecFormat::Mp4 => "mp4",
+            RecFormat::Mkv => "mkv",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RecQuality {
+    #[default]
+    High,
+    Medium,
+    Small,
+}
+
+impl RecQuality {
+    pub const ALL: [RecQuality; 3] = [RecQuality::High, RecQuality::Medium, RecQuality::Small];
+    pub fn label(self) -> &'static str {
+        match self {
+            RecQuality::High => "High",
+            RecQuality::Medium => "Medium",
+            RecQuality::Small => "Small",
+        }
+    }
+    /// Video bitrate at 1080p (scaled down for 720p).
+    pub fn kbps(self, q: Quality) -> u32 {
+        let k = match self {
+            RecQuality::High => 24_000,
+            RecQuality::Medium => 14_000,
+            RecQuality::Small => 8_000,
+        };
+        if q.size().1 < 1080 { k * 5 / 9 } else { k }
+    }
+    /// Roughly how much disk an hour takes, for the settings screen.
+    pub fn gb_per_hour(self, q: Quality) -> f32 {
+        (self.kbps(q) + 160) as f32 * 3600.0 / 8.0 / 1_000_000.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OverlayKind {
+    Image,
+    #[default]
+    Text,
+    Clock,
+}
+
+/// One picture, line of text or clock over the game. Positions and sizes
+/// are fractions of the picture, so they work at any stream size.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayItem {
+    pub id: u64,
+    pub kind: OverlayKind,
+    pub visible: bool,
+    /// Centre of the item (0..1 of the picture's width / height).
+    pub x: f32,
+    pub y: f32,
+    /// Height of the item: for text and clocks the letters, for images the
+    /// picture (0..1 of the picture's height).
+    pub size: f32,
+    /// Text items: what to show.
+    pub text: String,
+    /// Image items: the picture (PNG, JPG, WebP…).
+    pub path: String,
+    pub color: [u8; 3],
+    /// A dark plate behind text and clocks, so they stay readable.
+    pub plate: bool,
+    pub clock_24h: bool,
+    pub clock_seconds: bool,
+}
+
+impl Default for OverlayItem {
+    fn default() -> Self {
+        OverlayItem {
+            id: 0,
+            kind: OverlayKind::Text,
+            visible: true,
+            x: 0.5,
+            y: 0.1,
+            size: 0.05,
+            text: String::new(),
+            path: String::new(),
+            color: [0xF4, 0xF4, 0xF5],
+            plate: true,
+            clock_24h: false,
+            clock_seconds: false,
+        }
+    }
+}
+
+impl OverlayItem {
+    pub fn name(&self) -> String {
+        match self.kind {
+            OverlayKind::Text if self.text.trim().is_empty() => "Text".into(),
+            OverlayKind::Text => self.text.trim().chars().take(28).collect(),
+            OverlayKind::Clock => "Clock".into(),
+            OverlayKind::Image => Path::new(&self.path).file_name().and_then(|n| n.to_str()).unwrap_or("Picture").to_string(),
+        }
+    }
+}
+
+/// Another sound mixed into the stream.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSource {
+    pub enabled: bool,
+    /// The device as ffmpeg lists it.
+    pub device: String,
+    /// 0..2 (1 = as captured).
+    pub volume: f32,
+    pub muted: bool,
+}
+
+impl Default for AudioSource {
+    fn default() -> Self {
+        AudioSource { enabled: true, device: String::new(), volume: 1.0, muted: false }
+    }
+}
+
+/// Something a key combination does, from any app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HotkeyAction {
+    MuteMic,
+    ToggleRecording,
+    SaveReplay,
+    ToggleReplay,
+    ToggleCamera,
+    ToggleOverlays,
+}
+
+impl HotkeyAction {
+    pub const ALL: [HotkeyAction; 6] = [
+        HotkeyAction::MuteMic,
+        HotkeyAction::ToggleRecording,
+        HotkeyAction::SaveReplay,
+        HotkeyAction::ToggleReplay,
+        HotkeyAction::ToggleCamera,
+        HotkeyAction::ToggleOverlays,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            HotkeyAction::MuteMic => "Mute / unmute the mic",
+            HotkeyAction::ToggleRecording => "Start / stop recording",
+            HotkeyAction::SaveReplay => "Save a replay",
+            HotkeyAction::ToggleReplay => "Start / stop the replay buffer",
+            HotkeyAction::ToggleCamera => "Show / hide the camera",
+            HotkeyAction::ToggleOverlays => "Show / hide overlays",
+        }
+    }
+    /// What a fresh install uses (Ctrl+Alt+M was the only hotkey before).
+    pub fn default_keys(self) -> &'static str {
+        match self {
+            HotkeyAction::MuteMic => "Ctrl+Alt+M",
+            HotkeyAction::SaveReplay => "Ctrl+Alt+S",
+            _ => "",
+        }
+    }
+}
+
+/// A key combination like "Ctrl+Alt+M" (empty = none).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Hotkey {
+    pub action: HotkeyAction,
+    pub keys: String,
 }
 /// The look around the webcam picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -425,6 +647,41 @@ pub struct MicSettings {
     pub duck: bool,
     /// Holds your voice back to line up with the console's picture.
     pub delay_ms: u32,
+    /// Voice filters, in the order they run: noise gate (silence between
+    /// words), bass / treble in dB, compressor (evens out loud and quiet),
+    /// limiter (never clips).
+    pub gate: bool,
+    pub bass_db: f32,
+    pub treble_db: f32,
+    pub compressor: bool,
+    pub limiter: bool,
+}
+
+impl MicSettings {
+    /// The ffmpeg audio filters for these settings (empty = none).
+    pub fn filters(&self) -> String {
+        let mut f: Vec<String> = Vec::new();
+        if self.noise_suppression {
+            f.push("highpass=f=80".into());
+            f.push("afftdn=nf=-25".into());
+        }
+        if self.gate {
+            f.push("agate=threshold=0.02:ratio=4:attack=5:release=250".into());
+        }
+        if self.bass_db.abs() >= 0.5 {
+            f.push(format!("bass=g={:.0}:f=120", self.bass_db));
+        }
+        if self.treble_db.abs() >= 0.5 {
+            f.push(format!("treble=g={:.0}:f=5000", self.treble_db));
+        }
+        if self.compressor {
+            f.push("acompressor=threshold=0.125:ratio=3:attack=10:release=150:makeup=2".into());
+        }
+        if self.limiter {
+            f.push("alimiter=limit=0.9:level=false".into());
+        }
+        f.join(",")
+    }
 }
 
 impl Default for MicSettings {
@@ -437,6 +694,11 @@ impl Default for MicSettings {
             noise_suppression: true,
             duck: false,
             delay_ms: 120,
+            gate: false,
+            bass_db: 0.0,
+            treble_db: 0.0,
+            compressor: false,
+            limiter: false,
         }
     }
 }
@@ -501,6 +763,23 @@ impl Config {
         if self.selected >= self.consoles.len() {
             self.selected = 0;
         }
+        // One entry per hotkey action, in a fixed order; new ones get their default.
+        let mut keys = Vec::new();
+        for a in HotkeyAction::ALL {
+            let k = self.hotkeys.iter().find(|h| h.action == a).map(|h| h.keys.clone());
+            keys.push(Hotkey { action: a, keys: k.unwrap_or_else(|| a.default_keys().to_string()) });
+        }
+        self.hotkeys = keys;
+        // Every overlay needs its own id (dragging and the preview use it).
+        let mut seen = std::collections::HashSet::new();
+        let mut next = self.overlays.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+        for o in &mut self.overlays {
+            if o.id == 0 || !seen.insert(o.id) {
+                o.id = next;
+                seen.insert(next);
+                next += 1;
+            }
+        }
         self
     }
 
@@ -549,6 +828,11 @@ impl Config {
     }
 
     /// Writes to a temp file first so a crash never leaves half a config.
+    /// The keys bound to `a` ("" = none).
+    pub fn hotkey(&self, a: HotkeyAction) -> &str {
+        self.hotkeys.iter().find(|h| h.action == a).map_or("", |h| h.keys.as_str())
+    }
+
     pub fn save(&self) -> Result<()> {
         let path = Self::path();
         if let Some(dir) = path.parent() {

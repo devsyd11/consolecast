@@ -223,7 +223,7 @@ fn render_text(ffmpeg: &Path, text: &str, px: u32) -> Option<Text> {
 }
 
 /// Bold system fonts: (file, face index in a collection).
-const BOLD_FONTS: &[(&str, u32)] = &[
+pub(crate) const BOLD_FONTS: &[(&str, u32)] = &[
     ("/System/Library/Fonts/HelveticaNeue.ttc", 1),
     ("/System/Library/Fonts/Helvetica.ttc", 1),
     ("C:/Windows/Fonts/segoeuib.ttf", 0),
