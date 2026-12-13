@@ -18,6 +18,7 @@ mod h264;
 mod hotkeys;
 mod overlays;
 mod psn;
+mod remote;
 mod replay;
 mod source;
 mod streamer;

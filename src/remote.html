@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0b0d">
+<title>ConsoleCast remote</title>
+<style>
+  :root { --bg:#0b0b0d; --panel:#141417; --raised:#1d1d22; --border:#2a2a31; --text:#f4f4f5; --muted:#9a9aa3; --accent:rgb(198,255,61); --red:#ef4444; --warn:#fbbf24; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; padding:max(16px, env(safe-area-inset-top)) 16px 24px; }
+  h1 { font-size:20px; margin:0; letter-spacing:-.01em; }
+  .top { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px; }
+  .pill { display:inline-flex; align-items:center; gap:7px; padding:6px 12px; border-radius:999px; background:var(--panel); border:1px solid var(--border); font-size:13px; color:var(--muted); white-space:nowrap; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); }
+  .pill.live { color:#fff; background:#3a1214; border-color:#5c1d21; } .pill.live .dot { background:var(--red); }
+  .pill.ok .dot { background:#22c55e; }
+  section { background:var(--panel); border:1px solid var(--border); border-radius:18px; padding:14px; margin-bottom:12px; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 10px; font-weight:600; }
+  .grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:10px; }
+  button { font:inherit; color:var(--text); background:var(--raised); border:1px solid var(--border); border-radius:14px; padding:16px 10px; min-height:58px; font-weight:600; cursor:pointer; touch-action:manipulation; }
+  button:active { transform:scale(.98); }
+  button.on { border-color:var(--accent); color:var(--accent); }
+  button.rec.on { border-color:var(--red); color:#fff; background:#3a1214; }
+  button.warn.on { border-color:var(--warn); color:var(--warn); }
+  button .sub { display:block; font-weight:400; font-size:12px; color:var(--muted); margin-top:2px; }
+  .golive { width:100%; background:var(--accent); color:#111; border:none; font-size:17px; min-height:62px; }
+  .golive.stop { background:#3a1214; color:#fff; border:1px solid #5c1d21; }
+  .msg { font-size:13px; color:var(--warn); margin:0 0 12px; min-height:0; }
+  .login { max-width:360px; margin:12vh auto 0; }
+  input { width:100%; font:inherit; font-size:17px; color:var(--text); background:var(--raised); border:1px solid var(--border); border-radius:12px; padding:14px; margin:10px 0 12px; }
+  .hint { color:var(--muted); font-size:13px; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<div id="login" class="login hidden">
+  <h1>ConsoleCast remote</h1>
+  <p class="hint">Type the password shown in ConsoleCast under Settings → Phone remote.</p>
+  <input id="pw" type="password" autocomplete="current-password" placeholder="Password">
+  <button class="golive" id="go">Connect</button>
+  <p class="msg" id="loginmsg"></p>
+</div>
+
+<div id="app" class="hidden">
+  <div class="top">
+    <h1>ConsoleCast</h1>
+    <span class="pill" id="state"><span class="dot"></span><span id="statetext">Connecting…</span></span>
+  </div>
+  <p class="msg" id="msg"></p>
+  <section>
+    <h2>Scene</h2>
+    <div class="grid" id="scenes"></div>
+  </section>
+  <section>
+    <h2>Controls</h2>
+    <div class="grid">
+      <button class="rec" id="record">Record<span class="sub" id="recsub">Off</span></button>
+      <button class="warn" id="mute">Mic<span class="sub" id="micsub">On</span></button>
+      <button id="replay">Replay buffer<span class="sub" id="replaysub">Off</span></button>
+      <button id="save_replay">Save replay<span class="sub">The last moments</span></button>
+      <button id="camera">Camera<span class="sub" id="camsub">Off</span></button>
+      <button id="overlays">Overlays<span class="sub" id="ovsub">Showing</span></button>
+    </div>
+  </section>
+  <section>
+    <button class="golive" id="live">Go live</button>
+  </section>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let ws = null, state = null, pw = localStorage.getItem("cc-remote-pw") || "", retry = null;
+
+function time(s) {
+  s = Math.max(0, s | 0);
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60;
+  return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(x).padStart(2, "0");
+}
+
+function show(which) {
+  $("login").classList.toggle("hidden", which !== "login");
+  $("app").classList.toggle("hidden", which !== "app");
+}
+
+function send(op, extra) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(Object.assign({ op }, extra || {})));
+}
+
+function connect() {
+  clearTimeout(retry);
+  if (!pw) { show("login"); return; }
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/");
+  ws.onopen = () => send("hello", { password: pw });
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === "error" && m.auth) {
+      pw = ""; localStorage.removeItem("cc-remote-pw");
+      $("loginmsg").textContent = "Wrong password."; show("login"); return;
+    }
+    if (m.type === "error") { $("msg").textContent = m.message; return; }
+    if (m.type === "status") { state = m.state; state._at = Date.now(); render(); show("app"); }
+  };
+  ws.onclose = () => {
+    ws = null;
+    if (!pw) return;
+    $("statetext").textContent = "Reconnecting…";
+    $("state").className = "pill";
+    retry = setTimeout(connect, 2000);
+  };
+}
+
+function render() {
+  const s = state; if (!s) return;
+  const ago = (Date.now() - s._at) / 1000;
+  const pill = $("state");
+  if (s.live) { pill.className = "pill live"; $("statetext").textContent = "LIVE " + time(s.live_secs + ago); }
+  else if (s.source_ready) { pill.className = "pill ok"; $("statetext").textContent = "Ready"; }
+  else { pill.className = "pill"; $("statetext").textContent = "Not connected"; }
+  $("msg").textContent = s.error || "";
+
+  const box = $("scenes");
+  const key = JSON.stringify(s.scenes) + s.scene;
+  if (box.dataset.key !== key) {
+    box.dataset.key = key; box.innerHTML = "";
+    for (const sc of s.scenes) {
+      const b = document.createElement("button");
+      b.textContent = sc.name;
+      if (sc.id === s.scene) b.className = "on";
+      b.onclick = () => send("scene", { id: sc.id });
+      box.appendChild(b);
+    }
+  }
+  $("record").classList.toggle("on", s.recording);
+  $("recsub").textContent = s.recording ? "REC " + time(s.rec_secs + ago) : "Off";
+  $("mute").classList.toggle("on", s.mic_muted);
+  $("micsub").textContent = !s.mic_on ? "Not in use" : s.mic_muted ? "Muted" : "On";
+  $("replay").classList.toggle("on", s.replay);
+  $("replaysub").textContent = s.replay ? "Keeping " + s.replay_secs + " s" : "Off";
+  $("camera").classList.toggle("on", s.camera);
+  $("camsub").textContent = s.camera ? "On" : "Off";
+  $("overlays").classList.toggle("on", !s.overlays_hidden);
+  $("ovsub").textContent = s.overlays_hidden ? "Hidden" : "Showing";
+  const live = $("live");
+  live.textContent = s.live ? "End stream" : "Go live";
+  live.classList.toggle("stop", s.live);
+}
+
+for (const op of ["record", "mute", "replay", "save_replay", "camera", "overlays"]) $(op).onclick = () => send(op);
+$("live").onclick = () => {
+  if (!state) return;
+  if (state.live) { if (confirm("End the stream?")) send("stop_live"); }
+  else if (confirm("Go live now?")) send("go_live");
+};
+$("go").onclick = () => {
+  pw = $("pw").value.trim(); if (!pw) return;
+  localStorage.setItem("cc-remote-pw", pw); $("loginmsg").textContent = ""; connect();
+};
+$("pw").addEventListener("keydown", (e) => { if (e.key === "Enter") $("go").click(); });
+setInterval(render, 1000);
+connect();
+</script>
+</body>
+</html>

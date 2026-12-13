@@ -551,6 +551,10 @@ pub struct ConsoleCastApp {
     chat_feed: Arc<crate::chat::Feed>,
     chat: Option<crate::chat::TwitchChat>,
     chat_typed: Option<(Option<String>, Instant)>,
+    /// The phone remote, while switched on; or why it couldn't start.
+    remote: Option<crate::remote::Remote>,
+    remote_error: Option<(u16, String, String)>,
+    remote_sent: Option<serde_json::Value>,
     overlay_texture: Option<egui::TextureHandle>,
     overlay_seq: u64,
     /// The scene looked at and changed on the Scenes screen. In studio
@@ -675,6 +679,9 @@ impl ConsoleCastApp {
             chat_feed,
             chat: None,
             chat_typed: None,
+            remote: None,
+            remote_error: None,
+            remote_sent: None,
             overlay_texture: None,
             overlay_seq: 0,
             scene_edit: 0,
@@ -1046,6 +1053,80 @@ impl ConsoleCastApp {
             replay::save(&ffmpeg, &dir, secs, &out)?;
             Ok(out)
         }));
+    }
+
+    /// The phone remote follows its settings, takes its commands and gets
+    /// the state.
+    fn run_remote(&mut self, ctx: &egui::Context) {
+        let r = &self.cfg.remote;
+        let want = (r.on && !r.password.is_empty()).then(|| (r.port, r.password.clone()));
+        let have = self.remote.as_ref().map(|m| (m.port, m.password.clone()));
+        if want != have {
+            self.remote = None;
+            if let Some((port, pw)) = want {
+                // Don't retry the same failing setting every frame.
+                if self.remote_error.as_ref().is_none_or(|(p, w, _)| (*p, w) != (port, &pw)) {
+                    match crate::remote::Remote::start(port, &pw, ctx.clone()) {
+                        Ok(m) => {
+                            self.hub.push_log(format!("Phone remote on, port {port}"));
+                            self.remote = Some(m);
+                            self.remote_error = None;
+                            self.remote_sent = None;
+                        }
+                        Err(e) => self.remote_error = Some((port, pw, e)),
+                    }
+                }
+            } else {
+                self.remote_error = None;
+            }
+        }
+        let Some(cmds) = self.remote.as_ref().map(|m| m.take()) else { return };
+        for c in cmds {
+            use crate::remote::Command;
+            self.hub.push_log(format!("Phone remote: {c:?}"));
+            match c {
+                Command::Do(HotkeyAction::MuteMic) => {
+                    let muted = self.hub.mic.muted.load(Ordering::Relaxed);
+                    self.hub.mic.muted.store(!muted, Ordering::Relaxed);
+                }
+                Command::Do(a) => self.hotkey(a),
+                Command::GoLive if !self.live => {
+                    if self.conn() == Conn::Connected {
+                        self.go_live();
+                    } else {
+                        self.error = Some("Connect your console (or start capture) before going live.".into());
+                    }
+                }
+                Command::StopLive if self.live => self.stop_live(),
+                _ => {}
+            }
+        }
+        let rec = self.recording.as_ref().map(|f| f.since.elapsed().as_secs());
+        let status = serde_json::json!({
+            "live": self.live,
+            "live_secs": self.live_since.map_or(0, |s| s.elapsed().as_secs()),
+            "recording": rec.is_some(),
+            "rec_secs": rec.unwrap_or(0),
+            "replay": self.replay.is_some(),
+            "replay_secs": self.cfg.recording.replay_secs,
+            "mic_on": self.cfg.mic.enabled,
+            "mic_muted": self.hub.mic.muted.load(Ordering::Relaxed),
+            "camera": self.cfg.camera.enabled,
+            "overlays_hidden": self.cfg.overlays_hidden,
+            "scene": self.cfg.scene,
+            "scenes": self.cfg.scenes.iter().map(|s| serde_json::json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
+            "source_ready": self.conn() == Conn::Connected,
+            "error": self.error.clone().unwrap_or_default(),
+        });
+        // Counting seconds isn't a change: phones count those themselves.
+        let mut key = status.clone();
+        key["live_secs"] = 0.into();
+        key["rec_secs"] = 0.into();
+        if self.remote_sent.as_ref() != Some(&key) {
+            let Some(m) = &self.remote else { return };
+            m.set_status(status.to_string());
+            self.remote_sent = Some(key);
+        }
     }
 
     /// A global hotkey was pressed (muting the mic is already done).
@@ -1478,6 +1559,7 @@ impl ConsoleCastApp {
 
         // Hotkeys and overlays follow the settings.
         self.hotkeys.set(&self.cfg.all_hotkeys());
+        self.run_remote(ctx);
         for a in self.hotkeys.take_fired() {
             self.hotkey(a);
         }
@@ -5623,6 +5705,10 @@ impl ConsoleCastApp {
                             ui.add_space(16.0);
                             ui.separator();
                             ui.add_space(10.0);
+                            self.remote_settings(ui);
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(10.0);
                             self.encoding_settings(ui);
                         }
                     });
@@ -6009,6 +6095,48 @@ impl ConsoleCastApp {
                 self.capturing = None;
                 self.save();
             }
+        }
+    }
+
+    fn remote_settings(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Phone remote", "Switch scenes, record, save replays, mute and go live from your phone's browser, on the same Wi-Fi.");
+        let mut dirty = false;
+        let was = self.cfg.remote.on;
+        dirty |= switch_row(ui, "Phone remote", &mut self.cfg.remote.on, true);
+        if self.cfg.remote.on && !was && self.cfg.remote.password.is_empty() {
+            self.cfg.remote.password = crate::remote::new_password();
+        }
+        if self.cfg.remote.on {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Password").size(13.0).color(LABEL));
+                dirty |= ui.add(field(&mut self.cfg.remote.password, "Password").desired_width(130.0)).changed();
+                if link_button(ui, "New").clicked() {
+                    self.cfg.remote.password = crate::remote::new_password();
+                    dirty = true;
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("Port").size(13.0).color(LABEL));
+                dirty |= ui.add(egui::DragValue::new(&mut self.cfg.remote.port).range(1024..=65535)).changed();
+            });
+            if let Some((_, _, e)) = &self.remote_error {
+                ui.label(RichText::new(e).size(12.0).color(WARN));
+            } else if self.cfg.remote.password.is_empty() {
+                ui.label(RichText::new("Set a password to switch it on.").size(12.0).color(WARN));
+            } else if let Some(m) = &self.remote {
+                let ip = crate::remote::local_ip().unwrap_or_else(|| "this computer's address".into());
+                ui.label(RichText::new("On your phone, open").size(12.0).color(DIM));
+                ui.label(RichText::new(format!("http://{ip}:{}", m.port)).font(heading(18.0)).color(ACCENT));
+                let n = m.clients();
+                ui.label(RichText::new(match n {
+                    0 => "No phone connected yet. If Windows asks, allow ConsoleCast on private networks.".to_string(),
+                    1 => "1 phone connected".to_string(),
+                    n => format!("{n} phones connected"),
+                }).size(12.0).color(if n > 0 { OK_GREEN } else { DIM }));
+                ui.label(RichText::new("Programs can use it too: a WebSocket on the same port (see src/remote.rs).").size(12.0).color(DIM));
+            }
+        }
+        if dirty {
+            self.settings_dirty = true;
         }
     }
 

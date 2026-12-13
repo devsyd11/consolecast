@@ -153,6 +153,10 @@ delete your own. Each scene has:
 - Alerts: add an Alerts overlay and new subs, gifted subs, raids and bits from
   your Twitch chat pop up on stream, one after another. Pick which ones under
   Chat and alerts, and try each with its test button.
+- Phone remote: switch it on under Settings and open the address it shows on
+  your phone (same Wi-Fi) to switch scenes, record, save replays, mute the mic
+  and go live. It needs the password it shows. Other programs (a Stream Deck
+  plugin, say) can use the same WebSocket: see `src/remote.rs`.
 - What's behind them: the game, or a colour or picture that hides it.
 - Whether the camera shows and whether viewers hear the game.
 - An optional hotkey that switches to it from any app.
@@ -291,6 +295,7 @@ right-click it and choose **Open** the first time.
 | `src/chat.rs` | Twitch chat, read anonymously over IRC: messages, removals, and subs, gifts, raids and bits |
 | `src/camfx.rs` | Green screen, colour correction and .cube LUT looks for the webcam picture |
 | `src/overlays.rs` | Draws a scene (its cover, then its text, clock and picture overlays) into one layer for the preview and every output |
+| `src/remote.rs` | The phone remote: a password-protected page and WebSocket for controlling the app |
 | `src/replay.rs` | Recording file names, and saving the replay buffer's pieces as one MP4 |
 | `src/hotkeys.rs` | Global hotkeys (RegisterHotKey on Windows, Carbon on macOS) |
 | `src/sysstats.rs` | CPU use for the stats window |

@@ -294,10 +294,26 @@ pub struct Config {
     pub hotkeys: Vec<Hotkey>,
     /// Reading chat (and alerts) from Twitch.
     pub chat: ChatSettings,
+    /// Control from a phone (see `remote`).
+    pub remote: RemoteSettings,
     /// Saved setups to switch between (one per game, say).
     pub profiles: Vec<Profile>,
     /// The profile last used or saved; empty = none.
     pub profile: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteSettings {
+    pub on: bool,
+    pub port: u16,
+    pub password: String,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        RemoteSettings { on: false, port: 4466, password: String::new() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
