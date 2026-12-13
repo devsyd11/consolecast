@@ -541,6 +541,9 @@ pub struct ConsoleCastApp {
     ffmpeg: Option<PathBuf>,
     encoder: Option<Task<Encoder>>,
     encoder_ready: Option<Result<Encoder, String>>,
+    codec_task: Option<Task<Vec<config::Codec>>>,
+    /// Codecs this computer's encoder can make (for recordings).
+    codecs: Vec<config::Codec>,
     /// Can each switched-on destination's server be reached (by index)?
     net_check: Option<Task<Vec<(usize, bool)>>>,
     net_ok: Option<Vec<(usize, bool)>>,
@@ -638,6 +641,8 @@ impl ConsoleCastApp {
             ffmpeg,
             encoder,
             encoder_ready: None,
+            codec_task: None,
+            codecs: vec![config::Codec::H264],
             net_check,
             net_ok: None,
             pair_ps4: false,
@@ -797,6 +802,12 @@ impl ConsoleCastApp {
         (!self.cfg.overlays.is_empty()).then(|| self.overlays.layer())
     }
 
+    /// Encoding for a stream (H.264, which every platform takes).
+    fn video_opts(&self) -> streamer::VideoOpts {
+        let e = self.cfg.encoding;
+        streamer::VideoOpts { codec: config::Codec::H264, speed: e.speed, gop_secs: e.keyframe_secs }
+    }
+
     /// Recordings are made from the console's picture, through the encoder.
     fn can_record(&self) -> bool {
         self.conn() == Conn::Connected && matches!(self.encoder_ready, Some(Ok(_))) && self.ffmpeg.is_some()
@@ -838,7 +849,14 @@ impl ConsoleCastApp {
             Arc::new(move |l| hub.push_log(format!("[{name}] {l}")))
         };
         let cam = self.studio.overlay(&self.cfg.camera);
-        let mode = Mode::Live { url, kbps, cam, gfx: self.gfx_layer(), container };
+        let mut opts = self.video_opts();
+        if kind == OutKind::Replay {
+            // Pieces start on keyframes, every 2 s, in a codec MPEG-TS always takes.
+            (opts.codec, opts.gop_secs) = (config::Codec::H264, replay::PIECE_SECS);
+        } else {
+            opts.codec = self.cfg.encoding.rec_codec;
+        }
+        let mode = Mode::Live { url, kbps, cam, gfx: self.gfx_layer(), container, opts };
         let pipe = Pipeline::start(&ffmpeg, &mode, self.cfg.quality, encoder, audio, self.preview.clone(), stats.clone(), log)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(card) = self.slate_now(&ffmpeg) {
@@ -998,7 +1016,7 @@ impl ConsoleCastApp {
         };
         let cam = if self.live_cam { self.studio.overlay(&self.cfg.camera) } else { None };
         let gfx = if self.live_gfx { self.gfx_layer() } else { None };
-        let mode = Mode::Live { url, kbps, cam, gfx, container: streamer::Container::Flv };
+        let mode = Mode::Live { url, kbps, cam, gfx, container: streamer::Container::Flv, opts: self.video_opts() };
         let pipe = Pipeline::start(&ffmpeg, &mode, self.cfg.quality, encoder, audio, self.preview.clone(), stats.clone(), log)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(card) = self.slate_now(&ffmpeg) {
@@ -1213,7 +1231,14 @@ impl ConsoleCastApp {
 
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(r) = take_task(&mut self.encoder) {
+            if let (Ok(enc), Some(ffmpeg)) = (&r, self.ffmpeg.clone()) {
+                let enc = *enc;
+                self.codec_task = Some(spawn_task(ctx, move || Ok(streamer::codecs(&ffmpeg, enc))));
+            }
             self.encoder_ready = Some(r);
+        }
+        if let Some(Ok(c)) = take_task(&mut self.codec_task) {
+            self.codecs = c;
         }
         if let Some(r) = take_task(&mut self.net_check) {
             self.net_ok = r.ok();
@@ -1538,7 +1563,7 @@ impl ConsoleCastApp {
             (Icon::Layers, "Overlays", self.screen == Screen::Overlays),
             (Icon::Globe, "Destinations", self.screen == Screen::Destinations),
             (Icon::Gamepad, "Consoles", matches!(self.screen, Screen::Consoles | Screen::Pairing)),
-            (Icon::Gear, "Recording & hotkeys", self.screen == Screen::Settings),
+            (Icon::Gear, "Settings", self.screen == Screen::Settings),
             (Icon::Chart, "Stats", self.show_stats),
             (Icon::Log, "Log", self.show_log),
         ];
@@ -2459,7 +2484,8 @@ impl ConsoleCastApp {
         let d = self.cfg.destinations[i].clone();
         let (w, h) = q.size();
         let rate = d.kbps(q);
-        let capped = platform.max_kbps().is_some_and(|m| m < q.upload_bitrate_kbps());
+        let capped = d.kbps_override == 0 && platform.max_kbps().is_some_and(|m| m < q.upload_bitrate_kbps());
+        let mut rate_changed = false;
         egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(14).inner_margin(14).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -2467,11 +2493,31 @@ impl ConsoleCastApp {
             ui.label(RichText::new(format!("{w}×{h} · {} fps · {:.1} Mbps", q.fps(), rate as f32 / 1000.0)).font(heading(16.0)).color(TEXT));
             let note = if capped {
                 format!("Capped at {}'s {:.0} Mbps limit", platform.short(), rate as f32 / 1000.0)
+            } else if d.kbps_override > 0 {
+                "Your own bitrate".to_string()
             } else {
                 "Follows your Quality setting".to_string()
             };
             ui.label(RichText::new(note).size(12.0).color(DIM));
+            ui.add_space(4.0);
+            let dest = &mut self.cfg.destinations[i];
+            let mut own = dest.kbps_override > 0;
+            if switch_row(ui, "Choose the bitrate myself", &mut own, !self.live) {
+                dest.kbps_override = if own { rate } else { 0 };
+                rate_changed = true;
+            }
+            if dest.kbps_override > 0 {
+                ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+                let r = dest.kbps_range();
+                let slider = egui::Slider::new(&mut dest.kbps_override, r).step_by(250.0).show_value(false);
+                rate_changed |= ui.add_enabled(!self.live, slider).changed();
+                let hint = if self.live { "Bitrate changes apply next time you go live." } else { "More is sharper but needs more upload. Leave room: use about two thirds of your upload speed." };
+                ui.label(RichText::new(hint).size(12.0).color(DIM));
+            }
         });
+        if rate_changed {
+            self.settings_dirty = true;
+        }
         ui.add_space(12.0);
 
         let testing = self.dest_test.is_some();
@@ -4367,7 +4413,7 @@ impl ConsoleCastApp {
                 self.hub.mic.muted.store(!muted, Ordering::Relaxed);
             }
             let keys = self.cfg.hotkey(HotkeyAction::MuteMic);
-            let hint = if keys.is_empty() { "Set a mute hotkey in Recording & hotkeys".to_string() } else { format!("or {}, even from another app", hotkeys::display(keys)) };
+            let hint = if keys.is_empty() { "Set a mute hotkey in Settings".to_string() } else { format!("or {}, even from another app", hotkeys::display(keys)) };
             ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(DIM)).wrap());
         });
         ui.add_space(4.0);
@@ -4796,7 +4842,7 @@ impl ConsoleCastApp {
     }
 
     fn settings_screen(&mut self, ui: &mut egui::Ui) {
-        self.header(ui, "Recording & hotkeys", "Save your games to files, keep replays and control everything from the keyboard", |_| {});
+        self.header(ui, "Settings", "Recording, replays, encoding and hotkeys", |_| {});
         ui.add_space(20.0);
         if let Some(err) = self.error.clone() {
             if banner(ui, &err, true) {
@@ -4857,6 +4903,10 @@ impl ConsoleCastApp {
                             self.recording_settings(ui);
                         } else {
                             self.hotkey_settings(ui);
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            self.encoding_settings(ui);
                         }
                     });
                 });
@@ -4942,6 +4992,74 @@ impl ConsoleCastApp {
         ui.label(RichText::new(how).size(12.0).color(DIM));
         if self.replay.is_some() {
             ui.label(RichText::new("The buffer is on; a new length applies once it's turned off and on again.").size(12.0).color(DIM));
+        }
+        if dirty {
+            self.save();
+        }
+    }
+
+    fn encoding_settings(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+        let enc = match &self.encoder_ready {
+            Some(Ok(e)) => e.label().split(" · ").next().unwrap_or("").to_string(),
+            _ => "the video encoder".to_string(),
+        };
+        section(ui, "Video encoding", &format!("How {enc} turns the picture into video, for streams and recordings."));
+        field_label(ui, "Encoder");
+        let labels: Vec<&str> = config::EncSpeed::ALL.iter().map(|s| s.label()).collect();
+        let cur = config::EncSpeed::ALL.iter().position(|s| *s == self.cfg.encoding.speed).unwrap_or(1);
+        if let Some(i) = segmented(ui, &labels, cur, true) {
+            self.cfg.encoding.speed = config::EncSpeed::ALL[i];
+            dirty = true;
+        }
+        let hint = match self.cfg.encoding.speed {
+            config::EncSpeed::Quality => "Sharpest picture. Uses more of the graphics card.",
+            config::EncSpeed::Balanced => "A good picture without working the computer hard.",
+            config::EncSpeed::Fast => "Lightest on the computer. Pick this if Stats shows dropped frames.",
+        };
+        ui.label(RichText::new(hint).size(12.0).color(DIM));
+        ui.add_space(6.0);
+        field_label(ui, "Keyframe every");
+        let gops = [1u32, 2, 3, 4];
+        let labels = ["1 s", "2 s", "3 s", "4 s"];
+        let cur = gops.iter().position(|g| *g == self.cfg.encoding.keyframe_secs).unwrap_or(1);
+        if let Some(i) = segmented(ui, &labels, cur, true) {
+            self.cfg.encoding.keyframe_secs = gops[i];
+            dirty = true;
+        }
+        let hint = if self.cfg.encoding.keyframe_secs == 2 { "What Facebook, Twitch, YouTube and Kick ask for." } else { "Most platforms ask for 2 s; Facebook may warn about anything else." };
+        ui.label(RichText::new(hint).size(12.0).color(if self.cfg.encoding.keyframe_secs == 2 { DIM } else { WARN }));
+        ui.add_space(6.0);
+        field_label(ui, "Recording codec");
+        let mut pick = None;
+        ui.horizontal(|ui| {
+            for c in config::Codec::ALL {
+                let ok = self.codecs.contains(&c);
+                let on = self.cfg.encoding.rec_codec == c;
+                let b = egui::Button::new(RichText::new(c.label()).size(13.0).color(if on { BG } else if ok { LABEL } else { DIM }))
+                    .fill(if on { TEXT } else { RAISED })
+                    .stroke(Stroke::new(1.0, FIELD_BORDER))
+                    .corner_radius(8)
+                    .min_size(Vec2::new(72.0, 32.0));
+                let r = ui.add_enabled(ok, b);
+                let r = if ok { r } else { r.on_disabled_hover_text("This computer's encoder can't make it") };
+                if r.clicked() && !on {
+                    pick = Some(c);
+                }
+            }
+        });
+        if let Some(c) = pick {
+            self.cfg.encoding.rec_codec = c;
+            dirty = true;
+        }
+        let hint = match self.cfg.encoding.rec_codec {
+            config::Codec::H264 => "Plays everywhere.",
+            config::Codec::Hevc => "Same picture in a smaller file. Plays on most recent devices.",
+            config::Codec::Av1 => "Smallest files. Needs a recent player or editor.",
+        };
+        ui.label(RichText::new(format!("{hint} Streams always use H.264, which every platform takes; replays too.")).size(12.0).color(DIM));
+        if self.live || self.recording.is_some() {
+            ui.label(RichText::new("Changes apply to the next stream or recording.").size(12.0).color(WARN));
         }
         if dirty {
             self.save();
@@ -5175,7 +5293,7 @@ mod tests {
         // Wait for the audio format before starting ffmpeg, as the app does.
         std::thread::sleep(Duration::from_secs(3));
         let fmt = *hub.audio_fmt.lock().unwrap();
-        let pipe = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: q.upload_bitrate_kbps(), cam: None, gfx: None, container: streamer::Container::Flv }, q, encoder, fmt, preview.clone(), stats.clone(), log).unwrap();
+        let pipe = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: q.upload_bitrate_kbps(), cam: None, gfx: None, container: streamer::Container::Flv, opts: streamer::VideoOpts::default() }, q, encoder, fmt, preview.clone(), stats.clone(), log).unwrap();
         *hub.pipeline.lock().unwrap() = Some(pipe);
         println!("quality {} encoder {encoder:?} audio {fmt:?}", q.label());
 

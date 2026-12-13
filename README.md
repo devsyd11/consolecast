@@ -141,9 +141,14 @@ connected:
   file. It can turn on by itself whenever a console connects.
 
 **Hotkeys** work from any app, even while you play. Set them under
-**Recording & hotkeys** (the gear): mute the mic (**Ctrl + Alt + M** by
+**Settings** (the gear): mute the mic (**Ctrl + Alt + M** by
 default), save a replay (**Ctrl + Alt + S**), start / stop recording or the
 replay buffer, and show / hide the camera or overlays.
+
+**Encoding**, also under Settings: trade picture quality against work
+(Best quality, Balanced, Fastest), the keyframe interval, and H.264, HEVC or
+AV1 for recordings when your graphics card can make them. Streams always use
+H.264. Each destination can also take a bitrate you choose yourself.
 
 **Stats** (the bars in the sidebar) shows CPU use, the console's frame rate
 and losses, and for each platform and recording its frame rate, bitrate,

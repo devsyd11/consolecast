@@ -13,7 +13,7 @@
 //! its sample count, kept in step with `t0` by filling gaps with silence. Both
 //! inputs therefore share one timeline that starts at zero (-copyts keeps it).
 
-use crate::config::{Corner, Quality};
+use crate::config::{Codec, Corner, EncSpeed, Quality};
 use crate::flv;
 use crate::h264;
 use anyhow::{Context, Result};
@@ -78,30 +78,85 @@ impl Encoder {
         }
     }
 
-    fn args(self, kbps: u32, fps: u32) -> Vec<String> {
+    /// The ffmpeg encoder name for `codec` (None: this encoder can't make it).
+    fn codec_name(self, codec: Codec) -> Option<&'static str> {
+        Some(match (self, codec) {
+            (Encoder::Nvenc, Codec::H264) => "h264_nvenc",
+            (Encoder::Nvenc, Codec::Hevc) => "hevc_nvenc",
+            (Encoder::Nvenc, Codec::Av1) => "av1_nvenc",
+            (Encoder::Amf, Codec::H264) => "h264_amf",
+            (Encoder::Amf, Codec::Hevc) => "hevc_amf",
+            (Encoder::Amf, Codec::Av1) => "av1_amf",
+            (Encoder::Qsv, Codec::H264) => "h264_qsv",
+            (Encoder::Qsv, Codec::Hevc) => "hevc_qsv",
+            (Encoder::Qsv, Codec::Av1) => "av1_qsv",
+            (Encoder::VideoToolbox | Encoder::VideoToolboxAbr, Codec::H264) => "h264_videotoolbox",
+            (Encoder::VideoToolbox | Encoder::VideoToolboxAbr, Codec::Hevc) => "hevc_videotoolbox",
+            (Encoder::X264, Codec::H264) => "libx264",
+            _ => return None,
+        })
+    }
+
+    fn args(self, kbps: u32, fps: u32, opts: VideoOpts) -> Vec<String> {
+        let codec = if self.codec_name(opts.codec).is_some() { opts.codec } else { Codec::H264 };
+        let name = self.codec_name(codec).unwrap_or("libx264");
+        let h264 = codec == Codec::H264;
         let b = format!("{kbps}k");
         let buf = format!("{}k", kbps * 2);
-        let gop = (fps * 2).to_string(); // Facebook wants a keyframe every 2 s
-        let mut a: Vec<&str> = match self {
-            Encoder::Nvenc => vec![
-                "-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "cbr", "-profile:v",
-                "high", "-bf", "2", "-forced-idr", "1",
-            ],
-            Encoder::Amf => vec!["-c:v", "h264_amf", "-usage", "transcoding", "-rc", "cbr", "-profile:v", "high"],
-            Encoder::Qsv => vec!["-c:v", "h264_qsv", "-preset", "medium", "-profile:v", "high"],
-            Encoder::VideoToolbox => vec![
-                "-c:v", "h264_videotoolbox", "-profile:v", "high", "-realtime", "1", "-allow_sw", "0",
-                "-constant_bit_rate", "1",
-            ],
-            Encoder::VideoToolboxAbr => {
-                vec!["-c:v", "h264_videotoolbox", "-profile:v", "high", "-realtime", "1", "-allow_sw", "0"]
+        let gop = (fps * opts.gop_secs.clamp(1, 10)).to_string();
+        let speed = opts.speed;
+        let mut a: Vec<&str> = vec!["-c:v", name];
+        match self {
+            Encoder::Nvenc => {
+                let preset = match speed {
+                    EncSpeed::Quality => "p6",
+                    EncSpeed::Balanced => "p5",
+                    EncSpeed::Fast => "p3",
+                };
+                a.extend(["-preset", preset, "-tune", "hq", "-rc", "cbr", "-forced-idr", "1"]);
+                if codec != Codec::Av1 {
+                    a.extend(["-bf", "2"]);
+                }
             }
-            Encoder::X264 => vec![
-                "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-x264-params", "nal-hrd=cbr",
-            ],
-        };
+            Encoder::Amf => {
+                let q = match speed {
+                    EncSpeed::Quality => "quality",
+                    EncSpeed::Balanced => "balanced",
+                    EncSpeed::Fast => "speed",
+                };
+                a.extend(["-usage", "transcoding", "-rc", "cbr", "-quality", q]);
+            }
+            Encoder::Qsv => {
+                let preset = match speed {
+                    EncSpeed::Quality => "slower",
+                    EncSpeed::Balanced => "medium",
+                    EncSpeed::Fast => "veryfast",
+                };
+                a.extend(["-preset", preset]);
+            }
+            Encoder::VideoToolbox | Encoder::VideoToolboxAbr => {
+                a.extend(["-realtime", "1", "-allow_sw", "0"]);
+                // HEVC has no constant-bitrate mode in VideoToolbox.
+                if self == Encoder::VideoToolbox && h264 {
+                    a.extend(["-constant_bit_rate", "1"]);
+                }
+            }
+            Encoder::X264 => {
+                let preset = match speed {
+                    EncSpeed::Quality => "medium",
+                    EncSpeed::Balanced => "veryfast",
+                    EncSpeed::Fast => "superfast",
+                };
+                a.extend(["-preset", preset, "-x264-params", "nal-hrd=cbr"]);
+            }
+        }
+        match codec {
+            Codec::H264 => a.extend(["-profile:v", "high"]),
+            Codec::Hevc => a.extend(["-profile:v", "main", "-tag:v", "hvc1"]),
+            Codec::Av1 => {}
+        }
         a.extend(["-b:v", &b, "-maxrate", &b, "-bufsize", &buf, "-g", &gop, "-keyint_min", &gop]);
-        if matches!(self, Encoder::VideoToolbox | Encoder::VideoToolboxAbr) {
+        if matches!(self, Encoder::VideoToolbox | Encoder::VideoToolboxAbr) && h264 {
             // VideoToolbox picks level 4.0 on its own, which only allows
             // 1080p30: a 1080p60 stream labelled 4.0 breaks Facebook's ingest.
             // 4.2 covers 1080p60 and 720p60, 4.1 covers 1080p30.
@@ -184,7 +239,7 @@ pub fn detect_encoder(ffmpeg: &Path) -> Encoder {
             _ => "",
         };
         let codec: Vec<String> =
-            if name.is_empty() { enc.args(4_000, 30) } else { vec!["-c:v".into(), name.into()] };
+            if name.is_empty() { enc.args(4_000, 30, VideoOpts::default()) } else { vec!["-c:v".into(), name.into()] };
         // Encode one tiny frame; listing encoders isn't enough (driver/GPU may be missing).
         // 640x360: VideoToolbox refuses very small frames on some Macs.
         let ok = command(ffmpeg)
@@ -203,6 +258,31 @@ pub fn detect_encoder(ffmpeg: &Path) -> Encoder {
         }
     }
     Encoder::X264
+}
+
+/// The codecs `enc` can actually encode on this computer (H.264 always).
+pub fn codecs(ffmpeg: &Path, enc: Encoder) -> Vec<Codec> {
+    let mut list = vec![Codec::H264];
+    for codec in [Codec::Hevc, Codec::Av1] {
+        if enc.codec_name(codec).is_none() {
+            continue;
+        }
+        let opts = VideoOpts { codec, ..VideoOpts::default() };
+        let ok = command(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=1280x720:d=0.1"])
+            .args(["-frames:v", "1", "-pix_fmt", "yuv420p"])
+            .args(enc.args(4_000, 30, opts))
+            .args(["-f", "null", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            list.push(codec);
+        }
+    }
+    list
 }
 
 /// One H.264 keyframe (SPS+PPS+IDR) of a "Reconnecting to the PS5" card.
@@ -331,7 +411,24 @@ pub enum Mode {
         cam: Option<CamOverlay>,
         gfx: Option<Layer>,
         container: Container,
+        opts: VideoOpts,
     },
+}
+
+/// Encoding choices for a Live pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoOpts {
+    pub codec: Codec,
+    pub speed: EncSpeed,
+    /// Seconds between keyframes.
+    pub gop_secs: u32,
+}
+
+impl Default for VideoOpts {
+    fn default() -> Self {
+        // Facebook wants a keyframe every 2 s.
+        VideoOpts { codec: Codec::H264, speed: EncSpeed::Balanced, gop_secs: 2 }
+    }
 }
 
 /// What a Live pipeline writes.
@@ -541,7 +638,7 @@ impl Pipeline {
             layer_listeners.push((l, layer.clone()));
         }
 
-        if let Mode::Live { url, kbps, container, .. } = mode {
+        if let Mode::Live { url, kbps, container, opts, .. } = mode {
             let (w, h) = quality.size();
             let fps = quality.fps();
             if layers.is_empty() {
@@ -552,7 +649,7 @@ impl Pipeline {
                 args.extend(["-map", "[v]", "-map", "1:a:0"].map(String::from));
             }
             args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), fps.to_string()]);
-            args.extend(encoder.args(*kbps, fps));
+            args.extend(encoder.args(*kbps, fps, *opts));
             args.extend(
                 ["-af".to_string(), "aresample=async=1000".to_string()]);
             args.extend(["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"].map(String::from));
@@ -831,7 +928,7 @@ mod tests {
         let out = dir.join("dropout.flv");
         let _ = std::fs::remove_file(&out);
         let stats = Arc::new(Mutex::new(Stats::default()));
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000, cam: None, gfx: None, container: Container::Flv }, Quality::P1080_60, detect_encoder(&ffmpeg),
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000, cam: None, gfx: None, container: Container::Flv, opts: VideoOpts::default() }, Quality::P1080_60, detect_encoder(&ffmpeg),
             (2, 48_000), Arc::new(Mutex::new(Preview::default())), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
         p.set_slate(Arc::new(card));
         let silence = vec![0i16; 480 * 2];
@@ -895,7 +992,7 @@ mod tests {
         });
         let stats = Arc::new(Mutex::new(Stats::default()));
         let url = format!("rtmp://127.0.0.1:{port}/rtmp/test-key");
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url, kbps: 8_000, cam: None, gfx: None, container: Container::Flv }, Quality::P1080_60, Encoder::X264, (2, 48_000),
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url, kbps: 8_000, cam: None, gfx: None, container: Container::Flv, opts: VideoOpts::default() }, Quality::P1080_60, Encoder::X264, (2, 48_000),
             Arc::new(Mutex::new(Preview::default())), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
         let start = Instant::now();
         let silence = vec![0i16; 480 * 2];
@@ -959,7 +1056,7 @@ mod tests {
 
         let live_stats = Arc::new(Mutex::new(Stats::default()));
         let encoder = detect_encoder(&ffmpeg);
-        let live = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000, cam: None, gfx: None, container: Container::Flv }, Quality::P1080_60, encoder, (2, 48_000), preview.clone(), live_stats.clone(), log).unwrap();
+        let live = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000, cam: None, gfx: None, container: Container::Flv, opts: VideoOpts::default() }, Quality::P1080_60, encoder, (2, 48_000), preview.clone(), live_stats.clone(), log).unwrap();
         std::thread::spawn(move || drop(prev));
 
         for (n, au) in frames {
@@ -1000,7 +1097,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(800));
         let preview = Arc::new(Mutex::new(Preview::default()));
         let stats = Arc::new(Mutex::new(Stats::default()));
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000, cam: None, gfx: None, container: Container::Flv }, Quality::P1080_60, detect_encoder(&ffmpeg), (2, 48_000), preview, stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000, cam: None, gfx: None, container: Container::Flv, opts: VideoOpts::default() }, Quality::P1080_60, detect_encoder(&ffmpeg), (2, 48_000), preview, stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
         let start = Instant::now();
         let chunk = vec![0i16; 480 * 2];
         let mut killed_at = None;
@@ -1060,7 +1157,7 @@ mod tests {
         let preview = Arc::new(Mutex::new(Preview::default()));
         let stats = Arc::new(Mutex::new(Stats::default()));
         let encoder = detect_encoder(&ffmpeg);
-        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000, cam: None, gfx: None, container: Container::Flv }, Quality::P1080_60, encoder, (2, 48_000), preview, stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
+        let p = Pipeline::start(&ffmpeg, &Mode::Live { url: url.into(), kbps: 8_000, cam: None, gfx: None, container: Container::Flv, opts: VideoOpts::default() }, Quality::P1080_60, encoder, (2, 48_000), preview, stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
 
         let start = Instant::now();
         let chunk = vec![0i16; 480 * 2]; // 10 ms of stereo
@@ -1131,7 +1228,7 @@ mod tests {
         let preview = Arc::new(Mutex::new(Preview::default()));
         let start_out = |port: u16, kbps: u32, stats: &Arc<Mutex<Stats>>| {
             let name = format!("platform {port}");
-            Pipeline::start(&ffmpeg, &Mode::Live { url: format!("rtmp://127.0.0.1:{port}/app/key"), kbps, cam: None, gfx: None, container: Container::Flv }, Quality::P1080_60, encoder, (2, 48_000),
+            Pipeline::start(&ffmpeg, &Mode::Live { url: format!("rtmp://127.0.0.1:{port}/app/key"), kbps, cam: None, gfx: None, container: Container::Flv, opts: VideoOpts::default() }, Quality::P1080_60, encoder, (2, 48_000),
                 preview.clone(), stats.clone(), Arc::new(move |l| eprintln!("[{name}] {l}"))).unwrap()
         };
         let (a_stats, b_stats) = (Arc::new(Mutex::new(Stats::default())), Arc::new(Mutex::new(Stats::default())));
@@ -1216,6 +1313,7 @@ mod tests {
                 cam: Some(cam),
                 gfx: None,
                 container: Container::Flv,
+                opts: VideoOpts::default(),
             },
             Quality::P720_60,
             detect_encoder(&ffmpeg),
@@ -1339,7 +1437,7 @@ mod tests {
         let encoder = detect_encoder(&ffmpeg);
         let p = Pipeline::start(
             &ffmpeg,
-            &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000, cam: None, gfx: None, container: Container::Flv },
+            &Mode::Live { url: out.to_string_lossy().into_owned(), kbps: 8_000, cam: None, gfx: None, container: Container::Flv, opts: VideoOpts::default() },
             Quality::P1080_60,
             encoder,
             (2, 48_000),
@@ -1452,9 +1550,9 @@ mod tests {
             let p = Pipeline::start(&ffmpeg, &mode, Quality::P1080_60, encoder, (2, 48_000), Arc::new(Mutex::new(Preview::default())), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
             (p, stats)
         };
-        let (recorder, rec_stats) = start(Mode::Live { url: rec.to_string_lossy().into_owned(), kbps: 20_000, cam: None, gfx: Some(gfx), container: Container::Mp4 });
+        let (recorder, rec_stats) = start(Mode::Live { url: rec.to_string_lossy().into_owned(), kbps: 20_000, cam: None, gfx: Some(gfx), container: Container::Mp4, opts: VideoOpts::default() });
         let segs = Container::Segments { secs: crate::replay::PIECE_SECS, keep: crate::replay::pieces(4) };
-        let (buffer, buf_stats) = start(Mode::Live { url: crate::replay::pattern(&pieces), kbps: 20_000, cam: None, gfx: None, container: segs });
+        let (buffer, buf_stats) = start(Mode::Live { url: crate::replay::pattern(&pieces), kbps: 20_000, cam: None, gfx: None, container: segs, opts: VideoOpts::default() });
         // Both fed alike, as the hub does.
         let start_t = Instant::now();
         let silence = vec![0i16; 480 * 2];
@@ -1501,6 +1599,43 @@ mod tests {
         let rdur: f64 = probe(&ffmpeg, &saved, &["-show_entries", "format=duration", "-of", "csv=p=0"]).parse().unwrap_or(0.0);
         assert!((3.5..=9.0).contains(&rdur), "replay is {rdur} s long, wanted about 4-6 s");
         let _ = std::fs::remove_dir_all(&pieces);
+    }
+
+
+    /// Every encoder speed works with every codec this computer offers, and
+    /// HEVC recordings are tagged so Apple players open them.
+    /// Needs ffmpeg/ffprobe on PATH: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn every_encoder_choice_works() {
+        let ffmpeg = find_ffmpeg("").expect("ffmpeg on PATH");
+        let enc = detect_encoder(&ffmpeg);
+        let codecs = codecs(&ffmpeg, enc);
+        eprintln!("{enc:?} makes {codecs:?}");
+        let dir = std::env::temp_dir().join("consolecast-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        for codec in &codecs {
+            for speed in EncSpeed::ALL {
+                let opts = VideoOpts { codec: *codec, speed, gop_secs: 4 };
+                let out = dir.join(format!("enc-{codec:?}-{speed:?}.mp4"));
+                let ok = command(&ffmpeg)
+                    .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=1"])
+                    .args(["-pix_fmt", "yuv420p"])
+                    .args(enc.args(8_000, 60, opts))
+                    .arg(&out)
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok, "{enc:?} {codec:?} {speed:?} failed");
+                let v = probe(&ffmpeg, &out, &["-select_streams", "v:0", "-show_entries", "stream=codec_name,codec_tag_string", "-of", "csv=p=0"]);
+                let want = match codec {
+                    Codec::H264 => "h264",
+                    Codec::Hevc => "hevc,hvc1",
+                    Codec::Av1 => "av1",
+                };
+                assert!(v.starts_with(want), "{codec:?}: got {v}");
+            }
+        }
     }
 }
 

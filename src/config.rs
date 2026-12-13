@@ -136,11 +136,13 @@ pub struct Destination {
     pub key: String,
     /// Server address for Kick and custom RTMP (the others have a fixed one).
     pub server: String,
+    /// Video bitrate chosen by hand, in kbps (0 = automatic, from the quality).
+    pub kbps_override: u32,
 }
 
 impl Default for Destination {
     fn default() -> Self {
-        Destination { platform: Platform::Custom, enabled: false, key: String::new(), server: String::new() }
+        Destination { platform: Platform::Custom, enabled: false, key: String::new(), server: String::new(), kbps_override: 0 }
     }
 }
 
@@ -169,8 +171,13 @@ impl Destination {
     /// What we send to this platform: our quality's bitrate, capped at the
     /// platform's own limit.
     pub fn kbps(&self, q: Quality) -> u32 {
-        let ours = q.upload_bitrate_kbps();
+        let ours = if self.kbps_override > 0 { self.kbps_override } else { q.upload_bitrate_kbps() };
         self.platform.max_kbps().map_or(ours, |m| ours.min(m))
+    }
+
+    /// The bitrates a hand-picked bitrate can be set to, in kbps.
+    pub fn kbps_range(&self) -> std::ops::RangeInclusive<u32> {
+        1_500..=self.platform.max_kbps().unwrap_or(20_000)
     }
 }
 
@@ -266,6 +273,7 @@ pub struct Config {
     pub camera: CameraSettings,
     pub mic: MicSettings,
     pub recording: RecordingSettings,
+    pub encoding: EncodingSettings,
     /// Pictures, text and clocks over the game.
     pub overlays: Vec<OverlayItem>,
     /// All overlays hidden at once (the "Overlays on stream" switch).
@@ -273,6 +281,62 @@ pub struct Config {
     /// More sounds mixed in (desktop audio through Stereo Mix, Discord…).
     pub audio_sources: Vec<AudioSource>,
     pub hotkeys: Vec<Hotkey>,
+}
+
+/// How video is encoded, for streams and recordings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncodingSettings {
+    pub speed: EncSpeed,
+    /// Seconds between keyframes (most platforms want 2).
+    pub keyframe_secs: u32,
+    /// Codec of recordings; streams always use H.264, which every platform takes.
+    pub rec_codec: Codec,
+}
+
+impl Default for EncodingSettings {
+    fn default() -> Self {
+        EncodingSettings { speed: EncSpeed::Balanced, keyframe_secs: 2, rec_codec: Codec::H264 }
+    }
+}
+
+/// The encoder's trade-off between picture quality and work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EncSpeed {
+    Quality,
+    #[default]
+    Balanced,
+    Fast,
+}
+
+impl EncSpeed {
+    pub const ALL: [EncSpeed; 3] = [EncSpeed::Quality, EncSpeed::Balanced, EncSpeed::Fast];
+    pub fn label(self) -> &'static str {
+        match self {
+            EncSpeed::Quality => "Best quality",
+            EncSpeed::Balanced => "Balanced",
+            EncSpeed::Fast => "Fastest",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl Codec {
+    pub const ALL: [Codec; 3] = [Codec::H264, Codec::Hevc, Codec::Av1];
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC",
+            Codec::Av1 => "AV1",
+        }
+    }
 }
 
 /// Recording to a file and the replay buffer.
@@ -904,7 +968,7 @@ mod tests {
 
     #[test]
     fn destination_urls() {
-        let d = |p, key: &str, server: &str| Destination { platform: p, enabled: true, key: key.into(), server: server.into() };
+        let d = |p, key: &str, server: &str| Destination { platform: p, enabled: true, key: key.into(), server: server.into(), kbps_override: 0 };
         assert_eq!(d(Platform::Twitch, " live_1 ", "").url().unwrap(), "rtmps://ingest.global-contribute.live-video.net/app/live_1");
         assert_eq!(d(Platform::YouTube, "abcd-efgh", "").url().unwrap(), "rtmps://a.rtmps.youtube.com/live2/abcd-efgh");
         assert_eq!(d(Platform::Kick, "sk_1", "rtmps://x.global-contribute.live-video.net/app/").url().unwrap(), "rtmps://x.global-contribute.live-video.net/app/sk_1");
