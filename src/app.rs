@@ -75,6 +75,23 @@ fn take_task<T>(task: &mut Option<Task<T>>) -> Option<Result<T, String>> {
     done
 }
 
+/// Where the game picture is coming from right now.
+enum Source {
+    Console(Session),
+    /// Kept for its Drop, which stops the capture.
+    #[allow(dead_code)]
+    Capture(crate::source::CaptureSource),
+}
+
+impl Source {
+    fn request_keyframe(&self) {
+        // A capture makes a keyframe every second on its own.
+        if let Source::Console(s) = self {
+            s.request_keyframe();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Conn {
     Idle,
@@ -204,6 +221,9 @@ struct Hub {
     slate: Mutex<Option<((u32, u32), Arc<Vec<u8>>)>>,
     /// The microphone, mixed into the game audio of every live stream.
     mic: Arc<MicBus>,
+    /// The picture comes from a console (whose "Remote Play connected"
+    /// message is hidden from viewers), not a capture card or screen.
+    from_console: AtomicBool,
     log_file: Mutex<Option<std::fs::File>>,
 }
 
@@ -257,6 +277,7 @@ impl Hub {
             preview: Arc::new(Mutex::new(Preview::default())),
             slate: Mutex::new(None),
             mic: Arc::new(MicBus::default()),
+            from_console: AtomicBool::new(true),
             log_file: Mutex::new(log_file),
         }
     }
@@ -439,11 +460,12 @@ impl SessionSink for Hub {
     fn event(&self, event: SessionEvent) {
         match event {
             SessionEvent::Connected => {
-                *self.hide_until.lock().unwrap() = Some(Instant::now() + PS5_MESSAGE_HIDE);
-                *self.connected_at.lock().unwrap() = Some(Instant::now());
+                let console = self.from_console.load(Ordering::Relaxed);
+                *self.hide_until.lock().unwrap() = console.then(|| Instant::now() + PS5_MESSAGE_HIDE);
+                *self.connected_at.lock().unwrap() = console.then(Instant::now);
                 self.preview.lock().unwrap().toast_seen = None;
                 *self.conn.lock().unwrap() = Conn::Connected;
-                self.push_log("Connected to the console".into());
+                self.push_log(if console { "Connected to the console" } else { "Capturing" }.into());
             }
             SessionEvent::Nickname(n) => *self.nickname.lock().unwrap() = n,
             SessionEvent::LoginPinRequested => {
@@ -482,7 +504,7 @@ pub struct ConsoleCastApp {
     cfg: Config,
     hub: Arc<Hub>,
     screen: Screen,
-    session: Option<Session>,
+    session: Option<Source>,
     live: bool,
     /// When Go live was pressed; survives automatic reconnects.
     live_since: Option<Instant>,
@@ -707,7 +729,8 @@ impl ConsoleCastApp {
 
     fn connect(&mut self) {
         self.error = None;
-        if self.cfg.pairing().is_none() || self.cfg.account_id().is_err() {
+        let console = self.cfg.source.kind == config::SourceKind::Console;
+        if console && (self.cfg.pairing().is_none() || self.cfg.account_id().is_err()) {
             self.screen = Screen::Pairing;
             return;
         }
@@ -716,7 +739,7 @@ impl ConsoleCastApp {
             return;
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        if let Some(c) = self.cfg.consoles.get_mut(self.cfg.selected) {
+        if let (true, Some(c)) = (console, self.cfg.consoles.get_mut(self.cfg.selected)) {
             c.last_used = now;
         }
         self.save();
@@ -738,6 +761,10 @@ impl ConsoleCastApp {
     /// Opens a Remote Play session to the saved PS5 (also used to reconnect
     /// while live). On failure `hub.conn` is `Ended` with the reason.
     fn start_session(&mut self) -> bool {
+        if self.cfg.source.kind != config::SourceKind::Console {
+            return self.start_capture();
+        }
+        self.hub.from_console.store(true, Ordering::Relaxed);
         let (Some(pairing), Ok(account)) = (self.cfg.pairing(), self.cfg.account_id()) else {
             return false;
         };
@@ -755,7 +782,30 @@ impl ConsoleCastApp {
         let tap = Arc::new(SessionTap { hub: self.hub.clone(), id });
         match Session::start(&host, &pairing, account, &profile, tap) {
             Ok(s) => {
-                self.session = Some(s);
+                self.session = Some(Source::Console(s));
+                true
+            }
+            Err(e) => {
+                *self.hub.conn.lock().unwrap() = Conn::Ended(Some(format!("{e:#}")));
+                false
+            }
+        }
+    }
+
+    /// Starts capturing from a capture card or screen instead of a console.
+    fn start_capture(&mut self) -> bool {
+        let Some(ffmpeg) = self.ffmpeg.clone() else { return false };
+        self.hub.from_console.store(false, Ordering::Relaxed);
+        *self.hub.incoming.lock().unwrap() = Incoming { last_frame: Some(Instant::now()), ..Default::default() };
+        *self.hub.param_sets.lock().unwrap() = None;
+        self.hub.frames_seen.store(0, Ordering::Relaxed);
+        *self.hub.conn.lock().unwrap() = Conn::Connecting;
+        let id = self.hub.session_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let tap = Arc::new(SessionTap { hub: self.hub.clone(), id });
+        let src = self.cfg.source.clone();
+        match crate::source::CaptureSource::start(&ffmpeg, &src, self.cfg.quality.size(), self.cfg.quality.fps(), tap) {
+            Ok(c) => {
+                self.session = Some(Source::Capture(c));
                 true
             }
             Err(e) => {
@@ -1178,7 +1228,7 @@ impl ConsoleCastApp {
     /// it back up. Changing level reopens Remote Play (~5-10 s on the
     /// reconnect card), so it only reacts to repeated trouble.
     fn adapt_ps5_quality(&mut self) {
-        if self.ps5_lost_since.is_some() || !matches!(self.conn(), Conn::Connected) {
+        if self.cfg.source.kind != config::SourceKind::Console || self.ps5_lost_since.is_some() || !matches!(self.conn(), Conn::Connected) {
             return;
         }
         let levels = self.cfg.quality.ps5_levels();
@@ -1701,10 +1751,11 @@ impl ConsoleCastApp {
                 self.record_buttons(ui, &mut rec_action);
             });
         } else {
-            let ip = self.cfg.console().map(|c| c.label().to_string()).unwrap_or_default();
+            let console = self.cfg.source.kind == config::SourceKind::Console;
+            let ip = if console { self.cfg.console().map(|c| c.label().to_string()).unwrap_or_default() } else { crate::source::describe(&self.cfg.source) };
             let mut disconnect = false;
             let names: Vec<&str> = self.chosen_destinations().iter().map(|&i| self.cfg.destinations[i].platform.short()).collect();
-            let model = self.cfg.console().map_or("Console", |c| c.model());
+            let model = if console { self.cfg.console().map_or("Console", |c| c.model()) } else { self.cfg.source.kind.label() };
             let subtitle = if names.is_empty() { format!("{model} → choose where to stream") } else { format!("{model} → {}", names.join(", ")) };
             self.header(ui, "Stream", &subtitle, |ui| {
                 if matches!(conn, Conn::Connected | Conn::Connecting) && pill_button(ui, "Disconnect").clicked() {
@@ -1712,6 +1763,7 @@ impl ConsoleCastApp {
                 }
                 let (text, dot) = match &conn {
                     Conn::Idle if self.waking.is_some() => (format!("Waking {ip}…"), WARN),
+                    Conn::Idle if !console => ("Not capturing".to_string(), DIM),
                     Conn::Idle => ("Console not connected".to_string(), DIM),
                     Conn::Connecting => (format!("Connecting to {ip}…"), WARN),
                     Conn::Connected => (format!("Connected · {ip}"), OK_GREEN),
@@ -2114,6 +2166,14 @@ impl ConsoleCastApp {
         });
     }
 
+    fn source_noun(&self) -> &'static str {
+        match self.cfg.source.kind {
+            config::SourceKind::Console => "Console",
+            config::SourceKind::Capture => "Capture card",
+            config::SourceKind::Screen => "Screen",
+        }
+    }
+
     fn checks(&self) -> Vec<(Check, String)> {
         let conn = self.conn();
         let inc = self.hub.incoming.lock().unwrap();
@@ -2121,11 +2181,11 @@ impl ConsoleCastApp {
         let want_fps = self.cfg.quality.fps() as f32;
         let video = match (&conn, inc.size) {
             (Conn::Connected, Some((w, h))) if w == qw && h == qh && inc.fps >= want_fps * 0.85 => {
-                (Check::Ok, format!("Console sending {w}×{h} at {:.0} fps", inc.fps))
+                (Check::Ok, format!("{} sending {w}×{h} at {:.0} fps", self.source_noun(), inc.fps))
             }
-            (Conn::Connected, Some((w, h))) if w == qw && h == qh => (Check::Wait, format!("Console sending {w}×{h}, measuring fps…")),
-            (Conn::Connected, Some((w, h))) => (Check::Warn, format!("Console only sending {w}×{h}")),
-            (Conn::Connected, None) => (Check::Wait, "Waiting for the console's video…".into()),
+            (Conn::Connected, Some((w, h))) if w == qw && h == qh => (Check::Wait, format!("{} sending {w}×{h}, measuring fps…", self.source_noun())),
+            (Conn::Connected, Some((w, h))) => (Check::Warn, format!("{} only sending {w}×{h}", self.source_noun())),
+            (Conn::Connected, None) => (Check::Wait, "Waiting for the video…".into()),
             _ => (Check::Wait, format!("Connect to check the console sends {qh}p")),
         };
         drop(inc);
@@ -2164,107 +2224,111 @@ impl ConsoleCastApp {
         let checks = self.checks();
         let ok = checks.iter().filter(|(c, _)| *c == Check::Ok).count();
 
-        ui.spacing_mut().item_spacing.y = 4.0;
-        ui.label(RichText::new("Go live").font(heading(20.0)).color(TEXT));
-        let sub = if ok == checks.len() { "Everything checks out. You're ready." } else if connected { "Almost there. Finish the checks below." } else { "Connect your console to get started." };
-        ui.label(RichText::new(sub).size(13.0).color(MUTED));
-        ui.add_space(14.0);
+        // Everything but the button scrolls when the window is short.
+        let room = (ui.available_height() - 66.0).max(120.0);
+        egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new("Go live").font(heading(20.0)).color(TEXT));
+            let sub = if ok == checks.len() { "Everything checks out. You're ready." } else if connected { "Almost there. Finish the checks below." } else { "Connect your console to get started." };
+            ui.label(RichText::new(sub).size(13.0).color(MUTED));
+            ui.add_space(14.0);
 
-        self.console_card(ui, busy);
-        ui.add_space(12.0);
+            self.source_card(ui, busy);
+            ui.add_space(12.0);
 
-        ui.horizontal(|ui| {
-            field_label(ui, "Go live on");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if link_button(ui, "Manage").clicked() {
-                    self.screen = Screen::Destinations;
-                }
-            });
-        });
-        let mut changed = false;
-        let mut open = None;
-        // Set-up platforms get a row with a switch; the rest share one
-        // "Add" line, so the panel stays short.
-        let missing: Vec<&str> = self.cfg.destinations.iter().filter(|d| !d.ready()).map(|d| d.platform.short()).collect();
-        egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(14).inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for d in self.cfg.destinations.iter_mut().filter(|d| d.ready()) {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(32.0);
-                    badge(ui, d.platform, 20.0);
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(d.platform.short()).size(14.0).color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if switch(ui, &mut d.enabled, true).changed() {
-                            changed = true;
-                        }
-                    });
-                });
-            }
-            if !missing.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(32.0);
-                    let r = link_button(ui, "+ Add a platform");
-                    ui.add(egui::Label::new(RichText::new(missing.join(", ")).size(12.0).color(DIM)).truncate());
-                    if r.clicked() {
-                        open = self.cfg.destinations.iter().position(|d| !d.ready());
+            ui.horizontal(|ui| {
+                field_label(ui, "Go live on");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if link_button(ui, "Manage").clicked() {
+                        self.screen = Screen::Destinations;
                     }
                 });
-            }
-        });
-        if changed {
-            self.save();
-            self.recheck_servers();
-        }
-        if let Some(i) = open {
-            self.dest_sel = i;
-            self.screen = Screen::Destinations;
-        }
-        let total: u32 = self.chosen_destinations().iter().map(|&i| self.cfg.destinations[i].kbps(self.cfg.quality)).sum();
-        if total > 0 {
-            ui.label(RichText::new(format!("{:.1} Mbps upload in total", total as f32 / 1000.0)).size(12.0).color(DIM));
-        }
-        ui.add_space(12.0);
-
-        field_label(ui, "Quality");
-        let labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
-        let cur = Quality::ALL.iter().position(|q| *q == self.cfg.quality).unwrap_or(0);
-        if let Some(i) = segmented(ui, &labels, cur, !busy) {
-            self.cfg.quality = Quality::ALL[i];
-            self.save();
-        }
-        let hint = if busy {
-            "Disconnect to change quality."
-        } else {
-            match self.cfg.quality {
-                Quality::P1080_60 => "8 Mbps per platform · best for fast games",
-                Quality::P1080_30 => "6 Mbps per platform · for slower connections",
-                Quality::P720_60 => "4.5 Mbps per platform · smooth on weak upload",
-            }
-        };
-        ui.label(RichText::new(hint).size(12.0).color(DIM));
-        ui.add_space(14.0);
-
-        // Ready check
-        egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(16).inner_margin(14).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Ready check").size(12.0).strong().color(LABEL));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let c = if ok == checks.len() { OK_GREEN } else { MUTED };
-                    ui.label(RichText::new(format!("{ok} of {}", checks.len())).size(12.0).strong().color(c));
-                });
             });
-            let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
-            ui.painter().rect_filled(bar, 2.0, RAISED);
-            let mut fill = bar;
-            fill.set_width(bar.width() * ok as f32 / checks.len() as f32);
-            ui.painter().rect_filled(fill, 2.0, if ok == checks.len() { OK_GREEN } else { ACCENT });
-            for (c, t) in &checks {
-                check_row(ui, *c, t);
+            let mut changed = false;
+            let mut open = None;
+            // Set-up platforms get a row with a switch; the rest share one
+            // "Add" line, so the panel stays short.
+            let missing: Vec<&str> = self.cfg.destinations.iter().filter(|d| !d.ready()).map(|d| d.platform.short()).collect();
+            egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(14).inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for d in self.cfg.destinations.iter_mut().filter(|d| d.ready()) {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(32.0);
+                        badge(ui, d.platform, 20.0);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(d.platform.short()).size(14.0).color(TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if switch(ui, &mut d.enabled, true).changed() {
+                                changed = true;
+                            }
+                        });
+                    });
+                }
+                if !missing.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(32.0);
+                        let r = link_button(ui, "+ Add a platform");
+                        ui.add(egui::Label::new(RichText::new(missing.join(", ")).size(12.0).color(DIM)).truncate());
+                        if r.clicked() {
+                            open = self.cfg.destinations.iter().position(|d| !d.ready());
+                        }
+                    });
+                }
+            });
+            if changed {
+                self.save();
+                self.recheck_servers();
             }
+            if let Some(i) = open {
+                self.dest_sel = i;
+                self.screen = Screen::Destinations;
+            }
+            let total: u32 = self.chosen_destinations().iter().map(|&i| self.cfg.destinations[i].kbps(self.cfg.quality)).sum();
+            if total > 0 {
+                ui.label(RichText::new(format!("{:.1} Mbps upload in total", total as f32 / 1000.0)).size(12.0).color(DIM));
+            }
+            ui.add_space(12.0);
+
+            field_label(ui, "Quality");
+            let labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
+            let cur = Quality::ALL.iter().position(|q| *q == self.cfg.quality).unwrap_or(0);
+            if let Some(i) = segmented(ui, &labels, cur, !busy) {
+                self.cfg.quality = Quality::ALL[i];
+                self.save();
+            }
+            let hint = if busy {
+                "Disconnect to change quality."
+            } else {
+                match self.cfg.quality {
+                    Quality::P1080_60 => "8 Mbps per platform · best for fast games",
+                    Quality::P1080_30 => "6 Mbps per platform · for slower connections",
+                    Quality::P720_60 => "4.5 Mbps per platform · smooth on weak upload",
+                }
+            };
+            ui.label(RichText::new(hint).size(12.0).color(DIM));
+            ui.add_space(14.0);
+
+            // Ready check
+            egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(16).inner_margin(14).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Ready check").size(12.0).strong().color(LABEL));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let c = if ok == checks.len() { OK_GREEN } else { MUTED };
+                        ui.label(RichText::new(format!("{ok} of {}", checks.len())).size(12.0).strong().color(c));
+                    });
+                });
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+                ui.painter().rect_filled(bar, 2.0, RAISED);
+                let mut fill = bar;
+                fill.set_width(bar.width() * ok as f32 / checks.len() as f32);
+                ui.painter().rect_filled(fill, 2.0, if ok == checks.len() { OK_GREEN } else { ACCENT });
+                for (c, t) in &checks {
+                    check_row(ui, *c, t);
+                }
+            });
         });
 
         // Bottom action
@@ -2290,6 +2354,14 @@ impl ConsoleCastApp {
                 _ if self.waking.is_some() => {
                     if big_button(ui, size, "Cancel", RAISED, LABEL, None, true).clicked() {
                         self.cancel_wake();
+                    }
+                }
+                _ if self.cfg.source.kind != config::SourceKind::Console => {
+                    let src = &self.cfg.source;
+                    let can = self.ffmpeg.is_some() && (src.kind == config::SourceKind::Screen || !src.device.is_empty());
+                    let label = if src.kind == config::SourceKind::Screen { "Start screen capture" } else { "Start capture card" };
+                    if big_button(ui, size, label, ACCENT, BG, None, can).clicked() {
+                        self.connect();
                     }
                 }
                 _ => {
@@ -2847,6 +2919,63 @@ impl ConsoleCastApp {
     }
 
     /// The selected console on the Stream screen, with a link to change it.
+    /// Where the picture comes from: a console, a capture card or a screen.
+    fn source_card(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let kinds = config::SourceKind::ALL;
+        let labels: Vec<&str> = kinds.iter().map(|k| k.label()).collect();
+        let cur = kinds.iter().position(|k| *k == self.cfg.source.kind).unwrap_or(0);
+        if busy || self.waking.is_some() {
+            if self.cfg.source.kind != config::SourceKind::Console {
+                field_label(ui, "Video from");
+                let what = crate::source::describe(&self.cfg.source);
+                ui.label(RichText::new(format!("{} · {what}", self.cfg.source.kind.label())).size(14.0).color(TEXT));
+                return;
+            }
+        } else {
+            field_label(ui, "Video from");
+            if let Some(i) = segmented(ui, &labels, cur, true) {
+                self.cfg.source.kind = kinds[i];
+                self.save();
+            }
+            ui.add_space(8.0);
+        }
+        let mut dirty = false;
+        match self.cfg.source.kind {
+            config::SourceKind::Console => return self.console_card(ui, busy),
+            config::SourceKind::Capture => {
+                field_label(ui, "Capture card");
+                let cams = self.studio.devices.as_ref().map(|d| d.cameras.as_slice());
+                dirty |= device_picker(ui, "src-video", &mut self.cfg.source.device, cams, "Choose your capture card");
+            }
+            config::SourceKind::Screen => {
+                field_label(ui, "Screen");
+                let labels = ["1", "2", "3", "4"];
+                let cur = (self.cfg.source.screen as usize).min(3);
+                if let Some(i) = segmented(ui, &labels, cur, true) {
+                    self.cfg.source.screen = i as u32;
+                    dirty = true;
+                }
+            }
+        }
+        field_label(ui, "Game sound");
+        let mics = self.studio.devices.as_ref().map(|d| d.mics.as_slice());
+        let before = self.cfg.source.audio.clone();
+        dirty |= device_picker(ui, "src-audio", &mut self.cfg.source.audio, mics, "No sound");
+        if !before.is_empty() && ui.add(egui::Label::new(RichText::new("No sound").size(12.0).color(ACCENT)).sense(Sense::click())).clicked() {
+            self.cfg.source.audio.clear();
+            dirty = true;
+        }
+        let hint = if self.cfg.source.kind == config::SourceKind::Capture {
+            "Any console or PC through a capture card. For its sound, pick the card's audio device."
+        } else {
+            "For the computer's sound, pick Stereo Mix or VB-Cable."
+        };
+        ui.label(RichText::new(hint).size(12.0).color(DIM));
+        if dirty {
+            self.save();
+        }
+    }
+
     fn console_card(&mut self, ui: &mut egui::Ui, busy: bool) {
         let Some(c) = self.cfg.console().cloned() else { return };
         let (status, dot) = Self::state_text(&self.console_state(self.cfg.selected));

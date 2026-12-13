@@ -17,6 +17,7 @@ mod hotkeys;
 mod overlays;
 mod psn;
 mod replay;
+mod source;
 mod streamer;
 mod toast;
 mod studio;

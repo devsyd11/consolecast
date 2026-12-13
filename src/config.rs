@@ -270,6 +270,8 @@ pub struct Config {
     pub quality: Quality,
     /// Optional full path to ffmpeg; empty = next to the app, then PATH.
     pub ffmpeg_path: String,
+    /// Where the game picture comes from.
+    pub source: VideoSource,
     pub camera: CameraSettings,
     pub mic: MicSettings,
     pub recording: RecordingSettings,
@@ -513,6 +515,42 @@ impl Default for AudioSource {
     fn default() -> Self {
         AudioSource { enabled: true, device: String::new(), volume: 1.0, muted: false }
     }
+}
+
+/// Where the game picture comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SourceKind {
+    /// A PS5 or PS4 through Remote Play.
+    #[default]
+    Console,
+    /// A capture card (or any video device).
+    Capture,
+    /// A screen of this computer.
+    Screen,
+}
+
+impl SourceKind {
+    pub const ALL: [SourceKind; 3] = [SourceKind::Console, SourceKind::Capture, SourceKind::Screen];
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceKind::Console => "Console",
+            SourceKind::Capture => "Capture card",
+            SourceKind::Screen => "Screen",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct VideoSource {
+    pub kind: SourceKind,
+    /// Capture card: the video device.
+    pub device: String,
+    /// The sound viewers hear as the game (the capture card's audio, Stereo
+    /// Mix…); empty = none.
+    pub audio: String,
+    /// Screen: which one (0 = the main one).
+    pub screen: u32,
 }
 
 /// What hides the game in a scene.

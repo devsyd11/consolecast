@@ -130,6 +130,12 @@ Settings → Privacy & Security → Local Network**.
   volume and mute. For the computer's own sound, use Stereo Mix or VB-Cable
   (Windows) or BlackHole (Mac).
 
+**Other video sources.** Under **Video from** on the Stream screen, pick
+**Capture card** to stream any console or PC through a capture card (choose
+the card, and its audio device as the game sound), or **Screen** to stream
+one of this computer's screens (with Stereo Mix or VB-Cable as the sound).
+Then press **Start**; everything else works as with a console.
+
 **Scenes.** Open **Scenes** (the layers in the sidebar). ConsoleCast starts
 with *Starting soon*, *Gameplay*, *Be right back* and *Ending*; add, rename or
 delete your own. Each scene has:
@@ -263,6 +269,7 @@ right-click it and choose **Open** the first time.
 | `src/capture.rs` | Webcam and microphone through ffmpeg (DirectShow or AVFoundation), and the mic mix |
 | `src/frames.rs` | The built-in gamer frames, your own PNG frames, and the gamertag plate |
 | `src/studio.rs` | Keeps the webcam, mic and frame in step with the settings |
+| `src/source.rs` | Capture card and screen capture: H.264 frames and sound handed on like the console's |
 | `src/camfx.rs` | Green screen, colour correction and .cube LUT looks for the webcam picture |
 | `src/overlays.rs` | Draws a scene (its cover, then its text, clock and picture overlays) into one layer for the preview and every output |
 | `src/replay.rs` | Recording file names, and saving the replay buffer's pieces as one MP4 |
