@@ -107,8 +107,9 @@ Settings → Privacy & Security → Local Network**.
 
 - Turn on **Camera**, pick your webcam and a frame: Neon, Gamer HUD,
   Circle, Glitch, Arcade or Esports, in one of six colours, with your
-  gamertag (and an optional second line) on a name plate. Choose the corner
-  and size (S/M/L) of the camera.
+  gamertag (and an optional second line) on a name plate. Put the camera in a
+  corner at size S/M/L, or drag it anywhere on the preview and drag its corner
+  to resize it.
 - **My PNG** uses your own frame: add a PNG with a see-through middle (or drop
   one on the window) and ConsoleCast fits your camera into the see-through
   part. Frames are kept in the `frames` folder next to `config.json`. On a

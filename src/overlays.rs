@@ -89,7 +89,7 @@ impl Overlays {
 
     /// The layer for a stream or recording.
     pub fn layer(&self) -> Layer {
-        Layer { size: CANVAS, fps: LAYER_FPS, corner: None, sprite: self.sprite.clone() }
+        Layer { size: CANVAS, fps: LAYER_FPS, rect: None, sprite: self.sprite.clone() }
     }
 }
 

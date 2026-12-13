@@ -528,6 +528,8 @@ pub struct ConsoleCastApp {
     overlay_sel: Option<u64>,
     /// The overlay being dragged on the preview.
     overlay_drag: Option<u64>,
+    /// The webcam being dragged (true: resized by its corner).
+    cam_drag: Option<bool>,
     hotkeys: Hotkeys,
     /// Waiting for a key combination for this action (Settings screen).
     capturing: Option<HotkeyAction>,
@@ -631,6 +633,7 @@ impl ConsoleCastApp {
             overlay_seq: 0,
             overlay_sel: None,
             overlay_drag: None,
+            cam_drag: None,
             hotkeys,
             capturing: None,
             show_stats: false,
@@ -1880,14 +1883,65 @@ impl ConsoleCastApp {
     /// The framed webcam over a 16:9 picture, where viewers will see it.
     fn paint_camera(&self, ui: &egui::Ui, pic: Rect) {
         let (Some(t), true) = (&self.cam_texture, self.cfg.camera.enabled) else { return };
-        let (cw, ch) = crate::frames::canvas_size(self.cfg.camera.size);
-        let k = pic.width() / 1920.0;
-        let size = Vec2::new(cw as f32 * k, ch as f32 * k);
-        let m = pic.width() * 0.012;
-        let corner = self.cfg.camera.corner;
-        let x = if corner.left() { pic.left() + m } else { pic.right() - m - size.x };
-        let y = if corner.top() { pic.top() + m } else { pic.bottom() - m - size.y };
-        egui::Image::new((t.id(), size)).paint_at(ui, Rect::from_min_size(Pos2::new(x, y), size));
+        let r = self.camera_rect(pic);
+        egui::Image::new((t.id(), r.size())).paint_at(ui, r);
+    }
+
+    /// Where the framed webcam sits on a 16:9 picture on screen.
+    fn camera_rect(&self, pic: Rect) -> Rect {
+        let [x, y, w, h] = self.cfg.camera.rect(crate::frames::canvas_size(self.cfg.camera.size));
+        Rect::from_min_size(pic.min + Vec2::new(x * pic.width(), y * pic.height()), Vec2::new(w * pic.width(), h * pic.height()))
+    }
+
+    /// Moving the webcam (drag it) and resizing it (drag its corner handle)
+    /// on the Camera & mic preview. Locked while live: the streams place it
+    /// when they start.
+    fn edit_camera_on(&mut self, ui: &egui::Ui, resp: &egui::Response, pic: Rect) {
+        if !self.cfg.camera.enabled || self.cam_texture.is_none() {
+            return;
+        }
+        let r = self.camera_rect(pic);
+        let handle = Rect::from_center_size(r.right_bottom(), Vec2::splat(22.0));
+        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+        let locked = self.live;
+        if resp.drag_started() && !locked {
+            // Where the button went down: the drag starts a few pixels later.
+            let origin = ui.input(|i| i.pointer.press_origin()).or(pointer);
+            self.cam_drag = origin.and_then(|p| if handle.contains(p) { Some(true) } else if r.contains(p) { Some(false) } else { None });
+        }
+        if let Some(resize) = self.cam_drag {
+            let d = resp.drag_delta();
+            let cam = &mut self.cfg.camera;
+            if resize {
+                let w = (r.width() + d.x.max(d.y * r.width() / r.height().max(1.0))).max(8.0);
+                cam.scale = (cam.scale * w / r.width().max(1.0)).clamp(*config::CameraSettings::SCALES.start(), *config::CameraSettings::SCALES.end());
+                // Keep the top-left corner where it is.
+                let k = w / r.width().max(1.0);
+                let c = r.min + r.size() * k / 2.0;
+                cam.pos = Some([((c.x - pic.left()) / pic.width()).clamp(0.0, 1.0), ((c.y - pic.top()) / pic.height()).clamp(0.0, 1.0)]);
+            } else {
+                let c = r.center() + d;
+                cam.pos = Some([((c.x - pic.left()) / pic.width()).clamp(0.0, 1.0), ((c.y - pic.top()) / pic.height()).clamp(0.0, 1.0)]);
+            }
+            self.settings_dirty = true;
+            if resp.drag_stopped() {
+                self.cam_drag = None;
+            }
+        }
+        let p = ui.painter_at(pic);
+        let hover = resp.hover_pos();
+        if !locked && (self.cam_drag.is_some() || hover.is_some_and(|h| r.expand(10.0).contains(h))) {
+            p.rect_stroke(r, 4.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+            p.rect_filled(Rect::from_center_size(r.right_bottom(), Vec2::splat(10.0)), 2.0, ACCENT);
+            let icon = match (self.cam_drag, hover) {
+                (Some(true), _) => egui::CursorIcon::ResizeNwSe,
+                (Some(false), _) => egui::CursorIcon::Grabbing,
+                (None, Some(h)) if handle.contains(h) => egui::CursorIcon::ResizeNwSe,
+                (None, Some(h)) if r.contains(h) => egui::CursorIcon::Grab,
+                _ => egui::CursorIcon::Default,
+            };
+            ui.ctx().set_cursor_icon(icon);
+        }
     }
 
     fn stat_cards(&self, ui: &mut egui::Ui, w: f32) {
@@ -4046,8 +4100,7 @@ impl ConsoleCastApp {
     }
 
     fn studio_preview(&mut self, ui: &mut egui::Ui, w: f32, h: f32, edit_overlays: bool) {
-        let sense = if edit_overlays { Sense::click_and_drag() } else { Sense::hover() };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let radius = 20.0;
         let pic = Rect::from_center_size(rect.center(), Vec2::new(rect.width().min(rect.height() * 16.0 / 9.0), rect.height().min(rect.width() * 9.0 / 16.0)));
@@ -4080,6 +4133,8 @@ impl ConsoleCastApp {
         self.paint_camera(ui, pic);
         if edit_overlays {
             self.edit_overlays_on(ui, &resp, pic);
+        } else {
+            self.edit_camera_on(ui, &resp, pic);
         }
         painter.rect_stroke(rect, radius, Stroke::new(1.0, FIELD_BORDER), StrokeKind::Inside);
         let scrim = Color32::from_rgba_unmultiplied(10, 10, 11, 190);
@@ -4337,12 +4392,13 @@ impl ConsoleCastApp {
                     let y = grid.top() + if c.top() { 0.0 } else { 34.0 };
                     let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(44.0, 30.0));
                     let resp = ui.interact(r, egui::Id::unique(("cam-corner", i)), if live_locked { Sense::hover() } else { Sense::click() });
-                    let on = self.cfg.camera.corner == *c;
+                    let on = self.cfg.camera.corner == *c && self.cfg.camera.pos.is_none();
                     let fill = if on { ACCENT.gamma_multiply(0.25) } else { BG };
                     ui.painter().rect_filled(r, 7.0, fill);
                     ui.painter().rect_stroke(r, 7.0, Stroke::new(1.0, if on { ACCENT } else { FIELD_BORDER }), StrokeKind::Inside);
                     if resp.clicked() && !on {
                         self.cfg.camera.corner = *c;
+                        self.cfg.camera.pos = None;
                         dirty = true;
                     }
                 }
@@ -4358,21 +4414,25 @@ impl ConsoleCastApp {
                 for (i, s) in CamSize::ALL.iter().enumerate() {
                     let r = Rect::from_min_size(Pos2::new(inner.left() + i as f32 * (bw + 3.0), inner.top()), Vec2::new(bw, inner.height()));
                     let resp = ui.interact(r, egui::Id::unique(("cam-size", i)), if live_locked { Sense::hover() } else { Sense::click() });
-                    let on = self.cfg.camera.size == *s;
+                    let on = self.cfg.camera.size == *s && (self.cfg.camera.scale - 1.0).abs() < 0.01;
                     if on {
                         ui.painter().rect_filled(r, 8.0, if live_locked { LABEL } else { TEXT });
                     }
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, s.label(), heading(13.0), if on { BG } else { MUTED });
                     if resp.clicked() && !on {
                         self.cfg.camera.size = *s;
+                        self.cfg.camera.scale = 1.0;
                         dirty = true;
                     }
                 }
             });
         });
-        if live_locked {
-            ui.label(RichText::new("Corner and size are locked while you're live.").size(12.0).color(DIM));
-        }
+        let t = if live_locked {
+            "Place and size are locked while you're live."
+        } else {
+            "Or drag the camera on the preview to put it anywhere, and drag its corner to resize it."
+        };
+        ui.label(RichText::new(t).size(12.0).color(DIM));
         if dirty {
             self.settings_dirty = true;
         }
@@ -4805,7 +4865,7 @@ impl ConsoleCastApp {
         let under = |p: Pos2| boxes.iter().rev().find(|(_, b)| to_screen(*b).expand(4.0).contains(p)).map(|(id, _)| *id);
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
         if resp.drag_started() {
-            self.overlay_drag = pointer.and_then(under);
+            self.overlay_drag = ui.input(|i| i.pointer.press_origin()).or(pointer).and_then(under);
             if self.overlay_drag.is_some() {
                 self.overlay_sel = self.overlay_drag;
             }

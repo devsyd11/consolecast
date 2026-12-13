@@ -13,7 +13,7 @@
 //! its sample count, kept in step with `t0` by filling gaps with silence. Both
 //! inputs therefore share one timeline that starts at zero (-copyts keeps it).
 
-use crate::config::{Codec, Corner, EncSpeed, Quality};
+use crate::config::{Codec, EncSpeed, Quality};
 use crate::flv;
 use crate::h264;
 use anyhow::{Context, Result};
@@ -446,29 +446,32 @@ pub enum Container {
 }
 
 /// A picture laid over the game: `sprite` holds straight-alpha RGBA of
-/// `size` pixels, sent `fps` times a second. In a `corner` it keeps its size
-/// on a 1920×1080 picture (scaled with the stream); without one it covers
-/// the whole picture.
+/// `size` pixels, sent `fps` times a second. It is scaled into `rect`
+/// ((x, y, width, height) as fractions of the picture), or covers the whole
+/// picture without one.
 #[derive(Clone)]
 pub struct Layer {
     pub size: (u32, u32),
     pub fps: u32,
-    pub corner: Option<Corner>,
+    pub rect: Option<[f32; 4]>,
     pub sprite: SpriteSlot,
 }
 
 impl Layer {
     /// (width, height, x, y) of the layer on a `w`×`h` stream.
     pub fn placement(&self, w: u32, h: u32) -> (u32, u32, u32, u32) {
-        let Some(corner) = self.corner else {
+        let Some([fx, fy, fw, fh]) = self.rect else {
             return (w, h, 0, 0);
         };
-        let k = w as f32 / 1920.0;
-        let ow = ((self.size.0 as f32 * k).round() as u32) & !1;
-        let oh = ((self.size.1 as f32 * k).round() as u32) & !1;
-        let m = (w as f32 * 0.012).round() as u32;
-        let x = if corner.left() { m } else { w - ow - m };
-        let y = if corner.top() { m } else { h - oh - m };
+        let ow = (((fw * w as f32).round() as u32) & !1).clamp(2, w);
+        let oh = (((fh * h as f32).round() as u32) & !1).clamp(2, h);
+        // Measured from the nearer edge, so a layer in a corner keeps its
+        // exact margin after the size is rounded to even pixels.
+        let edge = |f: f32, fs: f32, total: u32, size: u32| -> u32 {
+            let start = if f + fs / 2.0 > 0.5 { ((f + fs) * total as f32).round() as u32 - size.min(((f + fs) * total as f32).round() as u32) } else { (f * total as f32).round() as u32 };
+            start.min(total - size)
+        };
+        let (x, y) = (edge(fx, fw, w, ow), edge(fy, fh, h, oh));
         (ow, oh, x, y)
     }
 }
@@ -484,18 +487,18 @@ pub struct Sprite {
 
 pub type SpriteSlot = Arc<Mutex<Sprite>>;
 
-/// The webcam layer of a live stream. `size` is the sprite's size in 1080p
-/// pixels; it is scaled with the stream and put in `corner`.
+/// The webcam layer of a live stream: a sprite of `size` pixels, put in
+/// `rect` (fractions of the picture; see `CameraSettings::rect`).
 #[derive(Clone)]
 pub struct CamOverlay {
     pub size: (u32, u32),
-    pub corner: Corner,
+    pub rect: [f32; 4],
     pub sprite: SpriteSlot,
 }
 
 impl CamOverlay {
     pub fn layer(&self) -> Layer {
-        Layer { size: self.size, fps: CAM_FPS, corner: Some(self.corner), sprite: self.sprite.clone() }
+        Layer { size: self.size, fps: CAM_FPS, rect: Some(self.rect), sprite: self.sprite.clone() }
     }
 
     /// (width, height, x, y) of the webcam layer on a `w`×`h` stream.
@@ -1298,7 +1301,7 @@ mod tests {
         }));
         let cam = CamOverlay {
             size: (sw, sh),
-            corner: Corner::BottomRight,
+            rect: crate::config::CameraSettings { corner: crate::config::Corner::BottomRight, ..Default::default() }.rect((sw, sh)),
             sprite,
         };
         let (ow, oh, x, y) = cam.placement(1280, 720);
@@ -1538,7 +1541,7 @@ mod tests {
         let gfx = Layer {
             size: (cw, ch),
             fps: 2,
-            corner: None,
+            rect: None,
             sprite: Arc::new(Mutex::new(Sprite { seq: 1, w: cw, h: ch, rgba: Arc::new(rgba) })),
         };
         let rec = dir.join("recording.mp4");

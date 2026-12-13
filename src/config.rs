@@ -666,6 +666,11 @@ pub struct CameraSettings {
     pub glow_on_talk: bool,
     pub corner: Corner,
     pub size: CamSize,
+    /// Where the camera's centre was dragged to (fractions of the picture);
+    /// None: in `corner`.
+    pub pos: Option<[f32; 2]>,
+    /// Bigger or smaller than `size` (dragging its corner).
+    pub scale: f32,
     /// Frames the user added (copies in %APPDATA%\ConsoleCast\frames).
     pub custom_frames: Vec<String>,
     /// The one used by `FrameStyle::Custom`.
@@ -685,6 +690,8 @@ impl Default for CameraSettings {
             glow_on_talk: true,
             corner: Corner::BottomLeft,
             size: CamSize::Medium,
+            pos: None,
+            scale: 1.0,
             custom_frames: Vec::new(),
             custom_frame: String::new(),
         }
@@ -692,6 +699,28 @@ impl Default for CameraSettings {
 }
 
 impl CameraSettings {
+    pub const SCALES: std::ops::RangeInclusive<f32> = 0.4..=3.0;
+
+    /// Where the framed webcam goes on a 16:9 picture, as (x, y, width,
+    /// height) fractions of it. `sprite` is the framed webcam's size in
+    /// 1080p pixels.
+    pub fn rect(&self, sprite: (u32, u32)) -> [f32; 4] {
+        let k = self.scale.clamp(*Self::SCALES.start(), *Self::SCALES.end());
+        let w = (sprite.0 as f32 / 1920.0 * k).min(1.0);
+        let h = (sprite.1 as f32 / 1080.0 * k).min(1.0);
+        let (cx, cy) = match self.pos {
+            Some([x, y]) => (x, y),
+            None => {
+                // 1.2% of the width from the edges, the same in pixels both ways.
+                let (mx, my) = (0.012, 0.012 * 16.0 / 9.0);
+                let cx = if self.corner.left() { mx + w / 2.0 } else { 1.0 - mx - w / 2.0 };
+                let cy = if self.corner.top() { my + h / 2.0 } else { 1.0 - my - h / 2.0 };
+                (cx, cy)
+            }
+        };
+        [(cx - w / 2.0).clamp(0.0, 1.0 - w), (cy - h / 2.0).clamp(0.0, 1.0 - h), w, h]
+    }
+
     pub fn frames_dir() -> PathBuf {
         Config::path().with_file_name("frames")
     }
@@ -921,6 +950,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_goes_where_it_was_dragged() {
+        let sprite = (480, 270); // a quarter of the picture each way
+        let mut cam = CameraSettings { corner: Corner::TopLeft, ..Default::default() };
+        let [x, y, w, h] = cam.rect(sprite);
+        assert!((w - 0.25).abs() < 1e-4 && (h - 0.25).abs() < 1e-4);
+        assert!((x - 0.012).abs() < 1e-4 && (y - 0.012 * 16.0 / 9.0).abs() < 1e-4);
+        cam.pos = Some([0.5, 0.5]);
+        cam.scale = 2.0;
+        let [x, y, w, h] = cam.rect(sprite);
+        assert!((w - 0.5).abs() < 1e-4 && (x - 0.25).abs() < 1e-4 && (y - 0.25).abs() < 1e-4 && (h - 0.5).abs() < 1e-4);
+        // Dragged past the edge: stays on the picture.
+        cam.pos = Some([1.0, 0.0]);
+        let [x, y, w, _] = cam.rect(sprite);
+        assert!((x + w - 1.0).abs() < 1e-4 && y == 0.0);
+    }
 
     #[test]
     fn old_facebook_key_becomes_a_destination() {

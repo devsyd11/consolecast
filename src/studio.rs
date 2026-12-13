@@ -134,7 +134,7 @@ impl Studio {
     pub fn overlay(&self, cam: &CameraSettings) -> Option<CamOverlay> {
         cam.enabled.then(|| CamOverlay {
             size: frames::canvas_size(cam.size),
-            corner: cam.corner,
+            rect: cam.rect(frames::canvas_size(cam.size)),
             sprite: self.sprite.clone(),
         })
     }
