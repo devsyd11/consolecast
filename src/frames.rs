@@ -198,14 +198,7 @@ fn filter_path(p: &str) -> String {
 }
 
 fn command(ffmpeg: &Path) -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new(ffmpeg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
-    }
-    c
+    crate::child::command(ffmpeg)
 }
 
 /// Draws `text` with ffmpeg's drawtext (white on black, read back as coverage).

@@ -8,6 +8,7 @@ mod camfx;
 mod capture;
 mod chat;
 mod chiaki;
+mod child;
 mod config;
 mod cpuid;
 mod discovery;
@@ -30,6 +31,9 @@ mod sysstats;
 pub const ICON_PNG: &[u8] = include_bytes!("../assets/consolecast-256.png");
 
 fn main() -> eframe::Result {
+    // The helper watchdog runs as a copy of this program (see child.rs).
+    #[cfg(unix)]
+    child::run_if_watchdog();
     chiaki::init();
     config::migrate_from_livebridge();
     let mut viewport = eframe::egui::ViewportBuilder::default()

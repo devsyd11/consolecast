@@ -13,21 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The id of the built-in test picture (for trying frames without a webcam).
 pub const TEST_CAMERA: &str = "lavfi:testsrc2";
 
 fn command(ffmpeg: &Path) -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new(ffmpeg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
-    c
+    crate::child::command(ffmpeg)
 }
 
 #[derive(Clone, Debug, PartialEq)]
