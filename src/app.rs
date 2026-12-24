@@ -224,6 +224,8 @@ struct Hub {
     slate: Mutex<Option<((u32, u32), Arc<Vec<u8>>)>>,
     /// The microphone, mixed into the game audio of every live stream.
     mic: Arc<MicBus>,
+    /// Your headphones.
+    phones: Arc<crate::monitor::Feed>,
     /// The picture comes from a console (whose "Remote Play connected"
     /// message is hidden from viewers), not a capture card or screen.
     from_console: AtomicBool,
@@ -280,6 +282,7 @@ impl Hub {
             preview: Arc::new(Mutex::new(Preview::default())),
             slate: Mutex::new(None),
             mic: Arc::new(MicBus::default()),
+            phones: Default::default(),
             from_console: AtomicBool::new(true),
             log_file: Mutex::new(log_file),
         }
@@ -449,13 +452,17 @@ impl SessionSink for Hub {
             self.audio_peak.store(peak.to_bits(), Ordering::Relaxed);
         }
         let outputs = self.outputs.lock().unwrap();
-        if outputs.is_empty() {
+        let phones = self.phones.on();
+        if outputs.is_empty() && !phones {
             return;
         }
         let fmt = *self.audio_fmt.lock().unwrap();
-        let mut stems = outputs.iter().any(|o| o.pipe.keeps_tracks()).then(Stems::default);
+        let mut stems = (phones || outputs.iter().any(|o| o.pipe.keeps_tracks())).then(Stems::default);
         let mixed = self.mic.mix(pcm, fmt, stems.as_mut());
         let pcm = mixed.as_deref().unwrap_or(pcm);
+        if let Some(st) = stems.as_ref().filter(|_| fmt == (2, 48_000)) {
+            self.phones.push(pcm, st);
+        }
         for o in outputs.iter() {
             o.pipe.send_audio(pcm, stems.as_ref());
         }
@@ -558,6 +565,8 @@ pub struct ConsoleCastApp {
     videos: crate::media::Videos,
     files: Arc<crate::media::Bank>,
     board: crate::media::Board,
+    monitor: crate::monitor::Monitor,
+    monitor_looked: bool,
     /// The scene viewers see (a stinger changes it part way through).
     air_scene: u64,
     jukebox: crate::media::Jukebox,
@@ -649,7 +658,8 @@ impl ConsoleCastApp {
         let studio = Studio::new(ctx.clone(), hub.mic.clone());
         let pages = crate::browser::Pool::default();
         let videos = crate::media::Videos::default();
-        let files = crate::media::Bank::new();
+        let monitor = crate::monitor::Monitor::new(hub.phones.clone());
+        let files = crate::media::Bank::new(hub.phones.clone());
         let _ = hub.mic.files.set(files.clone());
         let chat_feed = Arc::new(crate::chat::Feed::default());
         let overlays = Overlays::start(ctx.clone(), pages.frames(), videos.frames(), chat_feed.clone());
@@ -697,6 +707,8 @@ impl ConsoleCastApp {
             videos,
             files,
             board: Default::default(),
+            monitor,
+            monitor_looked: false,
             air_scene: 0,
             jukebox: Default::default(),
             chat_feed,
@@ -1624,6 +1636,7 @@ impl ConsoleCastApp {
         for a in self.hotkeys.take_fired() {
             self.hotkey(a);
         }
+        self.monitor.sync(&self.cfg.monitor);
         // Clips, music, and the sounds of alerts that just came up.
         self.board.tidy();
         if let Some(ff) = &self.ffmpeg {
@@ -3926,6 +3939,7 @@ fn hotkey_button(ui: &mut egui::Ui, keys: &mut String, a: HotkeyAction, capturin
 fn volume_row(ui: &mut egui::Ui, v: &mut f32) -> bool {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Volume").size(12.0).color(LABEL));
+        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(60.0, 160.0);
         let changed = ui.add(egui::Slider::new(v, 0.0..=1.5).show_value(false)).changed();
         ui.label(RichText::new(format!("{:.0}%", *v * 100.0)).size(12.0).color(MUTED));
         changed
@@ -5166,8 +5180,64 @@ impl ConsoleCastApp {
         ui.separator();
         ui.add_space(10.0);
         self.other_sounds(ui, &mut dirty);
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(10.0);
+        self.headphones(ui, &mut dirty);
         if dirty {
             self.settings_dirty = true;
+        }
+    }
+
+    /// Hearing the stream yourself.
+    fn headphones(&mut self, ui: &mut egui::Ui, dirty: &mut bool) {
+        ui.label(RichText::new("Headphones").font(heading(20.0)).color(TEXT));
+        ui.label(RichText::new("Hear what goes into the stream on this computer. Use headphones: from speakers, your mic would pick it up again.").size(12.0).color(DIM));
+        *dirty |= switch_row(ui, "Play it for me", &mut self.cfg.monitor.on, true);
+        if !self.cfg.monitor.on {
+            return;
+        }
+        let list = self.monitor.devices();
+        if list.is_none() && !std::mem::replace(&mut self.monitor_looked, true) {
+            self.monitor.refresh();
+        }
+        let m = &mut self.cfg.monitor;
+        let usual = "This computer's usual device";
+        egui::ComboBox::from_id_salt("monitor-device")
+            .selected_text(RichText::new(if m.device.is_empty() { usual } else { &m.device_name }).size(14.0))
+            .width(ui.available_width() - 8.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                let none = [(String::new(), usual.to_string())];
+                for (id, name) in none.iter().chain(list.iter().flatten()) {
+                    if ui.selectable_label(m.device == *id, name).clicked() {
+                        (m.device, m.device_name) = (id.clone(), name.clone());
+                        *dirty = true;
+                    }
+                }
+            });
+        if link_button(ui, "Look for devices again").clicked() {
+            self.monitor.refresh();
+        }
+        if let Some(e) = self.monitor.error() {
+            ui.label(RichText::new(e).size(12.0).color(RED_SOFT));
+        }
+        *dirty |= volume_row(ui, &mut m.volume);
+        *dirty |= switch_row(ui, "The game", &mut m.game, true);
+        *dirty |= switch_row(ui, "My voice", &mut m.voice, true);
+        *dirty |= switch_row(ui, "Music, clips and other sounds", &mut m.other, true);
+        // Something captured that hears this too.
+        let names = self.studio.devices.as_ref().map(|d| d.mics.clone()).unwrap_or_default();
+        let name = |id: &str| names.iter().find(|d| d.id == id).map_or(id.to_string(), |d| d.name.clone());
+        let mut inputs: Vec<String> = self.cfg.audio_sources.iter().filter(|s| s.enabled && !s.muted).map(|s| name(&s.device)).collect();
+        if self.cfg.mic.enabled {
+            inputs.push(name(&self.cfg.mic.device));
+        }
+        if self.cfg.source.kind != config::SourceKind::Console {
+            inputs.push(name(&self.cfg.source.audio));
+        }
+        if let Some(i) = inputs.iter().find(|i| crate::monitor::loops(i, &self.cfg.monitor.device_name)) {
+            ui.label(RichText::new(format!("{i} captures what this computer plays, so viewers would hear these sounds twice or echoing. Turn it off, or play this on another device.")).size(12.0).color(WARN));
         }
     }
 
@@ -6091,7 +6161,7 @@ impl ConsoleCastApp {
 
     fn sounds_screen(&mut self, ui: &mut egui::Ui) {
         let on = self.conn() == Conn::Connected;
-        let (text, color) = if on { ("Viewers can hear these", OK_GREEN) } else { ("Heard once your console is connected", DIM) };
+        let (text, color) = if on { ("Viewers can hear these", OK_GREEN) } else { ("Viewers hear these once your console is connected", DIM) };
         self.header(ui, "Sounds and music", "Clips to play with a click, a hotkey or your phone, and music in the background", |ui| status_pill(ui, text, color, PANEL));
         ui.add_space(20.0);
         let avail = ui.available_rect_before_wrap();

@@ -902,7 +902,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(ok.success());
-        let (mut vs, bank) = (Videos::default(), Bank::new());
+        let (mut vs, bank) = (Videos::default(), Bank::new(Default::default()));
         let mut o = Overlays::start(egui::Context::default(), crate::browser::Pool::default().frames(), vs.frames(), Arc::new(Feed::default()));
         let sc = |id, c| Scene { id, cover: Cover::Color, cover_color: c, ..Default::default() };
         let mut t = Transition { kind: TransitionKind::Stinger, path: path.to_string_lossy().into_owned(), cut_ms: 400, ..Default::default() };

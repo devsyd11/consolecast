@@ -2,6 +2,7 @@
 //! %APPDATA% on Windows, ~/Library/Application Support on macOS.
 
 use crate::media::{Music, VideoEnd};
+use crate::monitor::MonitorSettings;
 use crate::transition::{Transition, TransitionKind};
 use crate::chiaki::Pairing;
 use anyhow::{anyhow, Context, Result};
@@ -298,6 +299,8 @@ pub struct Config {
     /// The soundboard, and background music.
     pub sounds: Vec<Sound>,
     pub music: Music,
+    /// Hearing the stream in your headphones.
+    pub monitor: MonitorSettings,
     pub hotkeys: Vec<Hotkey>,
     /// Reading chat (and alerts) from Twitch.
     pub chat: ChatSettings,

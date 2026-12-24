@@ -17,6 +17,7 @@ mod flv;
 mod h264;
 mod hotkeys;
 mod media;
+mod monitor;
 mod overlays;
 mod psn;
 mod remote;

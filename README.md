@@ -130,6 +130,12 @@ Settings → Privacy & Security → Local Network**.
   volume and mute. For the computer's own sound, use Stereo Mix or VB-Cable
   (Windows) or BlackHole (Mac).
 
+- **Headphones** plays the stream's sound on this computer: the game, your
+  voice, and music, clips and other sounds, each switched on or off. Without a
+  console connected it plays your clips and music, to try them out. It warns
+  you when a captured device (Stereo Mix, say) would send it back into the
+  stream.
+
 **Other video sources.** Under **Video from** on the Stream screen, pick
 **Capture card** to stream any console or PC through a capture card (choose
 the card, and its audio device as the game sound), or **Screen** to stream
@@ -317,6 +323,7 @@ right-click it and choose **Open** the first time.
 | `src/source.rs` | Capture card and screen capture: H.264 frames and sound handed on like the console's |
 | `src/browser.rs` | Web page overlays: a hidden headless Edge/Chrome, pictured through its DevTools protocol |
 | `src/media.rs` | Video and sound files: decoding, playing in step, and mixing their sound in |
+| `src/monitor.rs` | Playing the stream's sound in your headphones (cpal) |
 | `src/transition.rs` | Scene changes: blending two scenes, and values that glide |
 | `src/chat.rs` | Twitch chat, read anonymously over IRC: messages, removals, and subs, gifts, raids and bits |
 | `src/camfx.rs` | Green screen, colour correction and .cube LUT looks for the webcam picture |

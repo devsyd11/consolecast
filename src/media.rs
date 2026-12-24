@@ -197,11 +197,13 @@ impl Drop for Voice {
 pub struct Bank {
     voices: Mutex<Vec<Arc<Voice>>>,
     last_pull: Mutex<Instant>,
+    /// Your headphones, for what's played while nothing pulls.
+    phones: Arc<crate::monitor::Feed>,
 }
 
 impl Bank {
-    pub fn new() -> Arc<Bank> {
-        let b = Arc::new(Bank { voices: Mutex::new(Vec::new()), last_pull: Mutex::new(Instant::now()) });
+    pub fn new(phones: Arc<crate::monitor::Feed>) -> Arc<Bank> {
+        let b = Arc::new(Bank { voices: Mutex::new(Vec::new()), last_pull: Mutex::new(Instant::now()), phones });
         let weak = Arc::downgrade(&b);
         std::thread::spawn(move || keep_time(weak));
         b
@@ -256,7 +258,9 @@ fn keep_time(bank: Weak<Bank>) {
         let frames = (at.elapsed().as_secs_f64() * RATE as f64) as usize;
         at += Duration::from_secs_f64(frames as f64 / RATE as f64);
         if frames > 0 {
-            b.mix(frames.min(RATE / 5) * 2, 1.0);
+            if let Some(pcm) = b.mix(frames.min(RATE / 5) * 2, 1.0) {
+                b.phones.push_files(&pcm);
+            }
         }
     }
 }
@@ -965,7 +969,7 @@ mod tests {
             "-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=3,drawbox=w=iw:h=ih:color=white:t=fill:enable='lt(mod(t,1),0.2)'",
             "-f", "lavfi", "-i", "sine=1000:d=3,asetnsamples=240,volume='if(lt(mod(t,1),0.2),4,0)':eval=frame", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
         ]);
-        let bank = Bank::new();
+        let bank = Bank::new(Default::default());
         let mut vs = Videos::default();
         let v = Video { path: path.clone(), h: 180, end: VideoEnd::Loop, restart: true, volume: 1.0, on_air: true, shown: true };
         let ff = ffmpeg();
@@ -1003,7 +1007,7 @@ mod tests {
         let song = |n: &str, hz: u32| make(n, &["-f", "lavfi", "-i", &format!("sine={hz}:d=1"), "-c:a", "libmp3lame"]);
         let (a, b, clip) = (song("one.mp3", 300), song("two.mp3", 500), song("clip.mp3", 900));
         let ff = ffmpeg();
-        let bank = Bank::new();
+        let bank = Bank::new(Default::default());
         let m = Music { files: vec![a.clone(), "C:/nope/missing.mp3".into(), b.clone()], volume: 1.0, ..Default::default() };
         let mut j = Jukebox::default();
         j.toggle(&ff, &bank, &m);
@@ -1058,7 +1062,7 @@ mod tests {
             "-f", "lavfi", "-i", "color=red:s=320x180:r=30:d=2,format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='if(lt(X,160),255,0)'",
             "-f", "lavfi", "-i", "sine=1000:d=2", "-c:v", "libvpx-vp9", "-b:v", "1M", "-c:a", "libopus",
         ]);
-        let bank = Bank::new();
+        let bank = Bank::new(Default::default());
         let mut vs = Videos::default();
         let k = (1, 1);
         let mut v = Video { path: path.clone(), h: 360, end: VideoEnd::Loop, restart: true, volume: 1.0, on_air: true, shown: true };
