@@ -1,7 +1,7 @@
 //! Settings saved in ConsoleCast/config.json under the OS config folder:
 //! %APPDATA% on Windows, ~/Library/Application Support on macOS.
 
-use crate::media::VideoEnd;
+use crate::media::{Music, VideoEnd};
 use crate::transition::{Transition, TransitionKind};
 use crate::chiaki::Pairing;
 use anyhow::{anyhow, Context, Result};
@@ -295,6 +295,9 @@ pub struct Config {
     pub overlays_hidden: bool,
     /// More sounds mixed in (desktop audio through Stereo Mix, Discord…).
     pub audio_sources: Vec<AudioSource>,
+    /// The soundboard, and background music.
+    pub sounds: Vec<Sound>,
+    pub music: Music,
     pub hotkeys: Vec<Hotkey>,
     /// Reading chat (and alerts) from Twitch.
     pub chat: ChatSettings,
@@ -338,8 +341,8 @@ pub struct Profile {
     pub settings: serde_json::Value,
 }
 
-const PROFILE_KEYS: [&str; 14] = [
-    "chat", "quality", "source", "camera", "mic", "recording", "encoding", "scenes", "scene", "studio_mode", "transition", "overlays_hidden", "audio_sources", "hotkeys",
+const PROFILE_KEYS: [&str; 16] = [
+    "chat", "quality", "source", "camera", "mic", "recording", "encoding", "scenes", "scene", "studio_mode", "transition", "overlays_hidden", "audio_sources", "sounds", "music", "hotkeys",
 ];
 
 /// How video is encoded, for streams and recordings.
@@ -758,16 +761,24 @@ pub enum HotkeyAction {
     ToggleOverlays,
     /// Switch to the scene with this id (keys are kept on the scene).
     Scene(u64),
+    /// Play the soundboard clip with this id (keys are kept on the clip).
+    Sound(u64),
+    StopSounds,
+    ToggleMusic,
+    NextSong,
 }
 
 impl HotkeyAction {
-    pub const ALL: [HotkeyAction; 6] = [
+    pub const ALL: [HotkeyAction; 9] = [
         HotkeyAction::MuteMic,
         HotkeyAction::ToggleRecording,
         HotkeyAction::SaveReplay,
         HotkeyAction::ToggleReplay,
         HotkeyAction::ToggleCamera,
         HotkeyAction::ToggleOverlays,
+        HotkeyAction::ToggleMusic,
+        HotkeyAction::NextSong,
+        HotkeyAction::StopSounds,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -778,6 +789,10 @@ impl HotkeyAction {
             HotkeyAction::ToggleCamera => "Show / hide the camera",
             HotkeyAction::ToggleOverlays => "Show / hide overlays",
             HotkeyAction::Scene(_) => "Switch scene",
+            HotkeyAction::Sound(_) => "Play a sound",
+            HotkeyAction::StopSounds => "Stop all sounds",
+            HotkeyAction::ToggleMusic => "Play / pause music",
+            HotkeyAction::NextSong => "Next song",
         }
     }
     /// What a fresh install uses (Ctrl+Alt+M was the only hotkey before).
@@ -787,6 +802,23 @@ impl HotkeyAction {
             HotkeyAction::SaveReplay => "Ctrl+Alt+S",
             _ => "",
         }
+    }
+}
+
+/// A soundboard clip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sound {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    pub volume: f32,
+    pub keys: String,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Sound { id: 0, name: String::new(), path: String::new(), volume: 0.8, keys: String::new() }
     }
 }
 
@@ -1188,6 +1220,12 @@ impl Config {
             let old = std::mem::take(&mut self.overlays);
             self.scenes[0].overlays.extend(old);
         }
+        for i in 0..self.sounds.len() {
+            let id = self.sounds[i].id;
+            if id == 0 || self.sounds[..i].iter().any(|s| s.id == id) {
+                self.sounds[i].id = self.sounds.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+            }
+        }
         // Every scene, and every overlay in it, needs its own id (dragging,
         // the preview and hotkeys use them).
         let mut seen = std::collections::HashSet::new();
@@ -1234,6 +1272,13 @@ impl Config {
                 sc.keys = keys.clone();
             } else if sc.keys == keys {
                 sc.keys.clear();
+            }
+        }
+        for s in &mut self.sounds {
+            if HotkeyAction::Sound(s.id) == a {
+                s.keys = keys.clone();
+            } else if s.keys == keys {
+                s.keys.clear();
             }
         }
     }
@@ -1300,6 +1345,7 @@ impl Config {
     pub fn all_hotkeys(&self) -> Vec<Hotkey> {
         let mut v = self.hotkeys.clone();
         v.extend(self.scenes.iter().map(|s| Hotkey { action: HotkeyAction::Scene(s.id), keys: s.keys.clone() }));
+        v.extend(self.sounds.iter().map(|s| Hotkey { action: HotkeyAction::Sound(s.id), keys: s.keys.clone() }));
         v
     }
 

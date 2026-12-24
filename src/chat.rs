@@ -81,11 +81,40 @@ pub struct AlertFilter {
     pub bits: bool,
     /// Cheers below this many bits get no alert.
     pub min_bits: u32,
+    pub sounds: AlertSounds,
+}
+
+/// A sound file for each kind of alert (empty = none).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AlertSounds {
+    pub sub: String,
+    pub gift: String,
+    pub raid: String,
+    pub bits: String,
+    pub volume: f32,
+}
+
+impl Default for AlertSounds {
+    fn default() -> Self {
+        AlertSounds { sub: String::new(), gift: String::new(), raid: String::new(), bits: String::new(), volume: 0.8 }
+    }
+}
+
+impl AlertSounds {
+    pub fn of(&self, k: &EventKind) -> &str {
+        match k {
+            EventKind::Sub | EventKind::Resub(_) => &self.sub,
+            EventKind::Gift(_) => &self.gift,
+            EventKind::Raid(_) => &self.raid,
+            EventKind::Bits(_) => &self.bits,
+        }
+    }
 }
 
 impl Default for AlertFilter {
     fn default() -> Self {
-        AlertFilter { subs: true, gifts: true, raids: true, bits: true, min_bits: 1 }
+        AlertFilter { subs: true, gifts: true, raids: true, bits: true, min_bits: 1, sounds: AlertSounds::default() }
     }
 }
 

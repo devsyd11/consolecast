@@ -66,6 +66,17 @@
       <button id="overlays">Overlays<span class="sub" id="ovsub">Showing</span></button>
     </div>
   </section>
+  <section id="soundbox" class="hidden">
+    <h2>Sounds</h2>
+    <div class="grid" id="sounds"></div>
+  </section>
+  <section id="musicbox" class="hidden">
+    <h2>Music</h2>
+    <div class="grid">
+      <button id="music">Music<span class="sub" id="musicsub">Off</span></button>
+      <button id="next_song">Next song</button>
+    </div>
+  </section>
   <section>
     <button class="golive" id="live">Go live</button>
   </section>
@@ -138,6 +149,24 @@ function render() {
       box.appendChild(b);
     }
   }
+  const sb = $("sounds"), skey = JSON.stringify(s.sounds);
+  if (sb.dataset.key !== skey) {
+    sb.dataset.key = skey; sb.innerHTML = "";
+    for (const x of s.sounds) {
+      const b = document.createElement("button");
+      b.textContent = x.name;
+      if (x.playing) b.className = "on";
+      b.onclick = () => send("sound", { id: x.id });
+      sb.appendChild(b);
+    }
+    const b = document.createElement("button");
+    b.textContent = "Stop sounds"; b.onclick = () => send("stop_sounds");
+    sb.appendChild(b);
+  }
+  $("soundbox").classList.toggle("hidden", !s.sounds.length);
+  $("musicbox").classList.toggle("hidden", !s.music.songs);
+  $("music").classList.toggle("on", s.music.playing);
+  $("musicsub").textContent = s.music.name ? (s.music.playing ? "" : "Paused: ") + s.music.name : "Off";
   $("record").classList.toggle("on", s.recording);
   $("recsub").textContent = s.recording ? "REC " + time(s.rec_secs + ago) : "Off";
   $("mute").classList.toggle("on", s.mic_muted);
@@ -153,7 +182,7 @@ function render() {
   live.classList.toggle("stop", s.live);
 }
 
-for (const op of ["connect", "record", "mute", "replay", "save_replay", "camera", "overlays"]) $(op).onclick = () => send(op);
+for (const op of ["connect", "music", "next_song", "record", "mute", "replay", "save_replay", "camera", "overlays"]) $(op).onclick = () => send(op);
 $("live").onclick = () => {
   if (!state) return;
   if (state.live) { if (confirm("End the stream?")) send("stop_live"); }

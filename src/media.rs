@@ -36,7 +36,7 @@ pub struct Voice {
     played: AtomicU64,
     wait: AtomicU64,
     /// Turned down while you talk.
-    duck: bool,
+    duck: AtomicBool,
     pub paused: AtomicBool,
     ending: AtomicBool,
     eof: AtomicBool,
@@ -54,7 +54,7 @@ impl Voice {
             was: Mutex::new(volume),
             played: AtomicU64::new(0),
             wait: AtomicU64::new(0),
-            duck,
+            duck: AtomicBool::new(duck),
             paused: AtomicBool::new(paused),
             ending: AtomicBool::new(false),
             eof: AtomicBool::new(false),
@@ -110,7 +110,8 @@ impl Voice {
         let _ = child.wait();
         let why = errs.join().unwrap_or_default();
         if !any && !self.done.load(Ordering::Relaxed) {
-            *self.error.lock().unwrap() = Some(why.lines().last().unwrap_or("no sound in it").to_string());
+            let why = if why.contains("No such file") { "it's no longer there" } else { why.lines().last().unwrap_or("there's no sound in it") };
+            *self.error.lock().unwrap() = Some(why.to_string());
         }
         self.eof.store(true, Ordering::Relaxed);
     }
@@ -123,6 +124,15 @@ impl Voice {
     pub fn end(&self, over: Duration) {
         self.ending.store(true, Ordering::Relaxed);
         self.gain.to(0.0, over);
+    }
+
+    /// Played to its end (or stopped, or it couldn't be played).
+    pub fn over(&self) -> bool {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
     }
 
     /// Enough decoded to start without a gap.
@@ -161,7 +171,7 @@ impl Voice {
             self.wait.store(wait.saturating_sub(out.len() as u64 / 2), Ordering::Relaxed);
             return true;
         }
-        let to = gain * f32::from_bits(self.volume.load(Ordering::Relaxed)) * if self.duck { duck } else { 1.0 };
+        let to = gain * f32::from_bits(self.volume.load(Ordering::Relaxed)) * if self.duck.load(Ordering::Relaxed) { duck } else { 1.0 };
         let from = std::mem::replace(&mut *self.was.lock().unwrap(), to);
         let eof = self.eof.load(Ordering::Relaxed);
         let mut b = self.buf.lock().unwrap();
@@ -247,6 +257,244 @@ fn keep_time(bank: Weak<Bank>) {
         at += Duration::from_secs_f64(frames as f64 / RATE as f64);
         if frames > 0 {
             b.mix(frames.min(RATE / 5) * 2, 1.0);
+        }
+    }
+}
+
+/// The soundboard's clips playing now.
+#[derive(Default)]
+pub struct Board {
+    playing: HashMap<u64, Arc<Voice>>,
+    pub errors: HashMap<u64, String>,
+}
+
+impl Board {
+    /// Plays a clip, from the start if it's already playing.
+    pub fn play(&mut self, ffmpeg: &Path, bank: &Bank, id: u64, path: &str, volume: f32) {
+        self.stop(id);
+        self.errors.remove(&id);
+        self.playing.insert(id, bank.play(ffmpeg, path, volume, false, false, false));
+    }
+
+    pub fn stop(&mut self, id: u64) {
+        if let Some(v) = self.playing.remove(&id) {
+            v.end(Duration::from_millis(80));
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        for (_, v) in self.playing.drain() {
+            v.end(Duration::from_millis(80));
+        }
+    }
+
+    pub fn is_playing(&self, id: u64) -> bool {
+        self.playing.contains_key(&id)
+    }
+
+    pub fn any(&self) -> bool {
+        !self.playing.is_empty()
+    }
+
+    pub fn set_volume(&self, id: u64, volume: f32) {
+        if let Some(v) = self.playing.get(&id) {
+            v.set_volume(volume);
+        }
+    }
+
+    /// Lets go of finished clips. Called every UI frame.
+    pub fn tidy(&mut self) {
+        let errors = &mut self.errors;
+        self.playing.retain(|id, v| {
+            if let Some(e) = v.error().filter(|_| v.over()) {
+                errors.insert(*id, e);
+            }
+            !v.over()
+        });
+    }
+}
+
+/// Background music: the songs, and how they play.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Music {
+    pub files: Vec<String>,
+    pub shuffle: bool,
+    pub volume: f32,
+    /// Turned down while you talk.
+    pub duck: bool,
+}
+
+impl Default for Music {
+    fn default() -> Self {
+        Music { files: Vec::new(), shuffle: false, volume: 0.3, duck: true }
+    }
+}
+
+impl Music {
+    pub fn add(&mut self, p: PathBuf) {
+        let p = p.to_string_lossy().into_owned();
+        if !self.files.contains(&p) {
+            self.files.push(p);
+        }
+    }
+
+    /// Adds the sound files of a folder (not of folders in it), by name.
+    pub fn add_folder(&mut self, dir: &Path) {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| SOUND_FILES.iter().any(|s| x.eq_ignore_ascii_case(s))))
+            .collect();
+        found.sort();
+        for p in found {
+            self.add(p);
+        }
+    }
+}
+
+/// Plays the `Music` list, over and over.
+#[derive(Default)]
+pub struct Jukebox {
+    /// The songs in playing order, and which is on.
+    order: Vec<String>,
+    at: usize,
+    shuffled: bool,
+    voice: Option<Arc<Voice>>,
+    paused: bool,
+    /// Songs in a row that couldn't be played.
+    failed: usize,
+    pub error: Option<String>,
+}
+
+impl Jukebox {
+    pub fn playing(&self) -> bool {
+        self.voice.is_some() && !self.paused
+    }
+
+    /// The song that's on (playing or paused).
+    pub fn song(&self) -> Option<&str> {
+        self.voice.as_ref().and_then(|_| self.order.get(self.at)).map(|s| s.as_str())
+    }
+
+    pub fn toggle(&mut self, ffmpeg: &Path, bank: &Bank, m: &Music) {
+        match &self.voice {
+            Some(v) => {
+                self.paused = !self.paused;
+                v.paused.store(self.paused, Ordering::Relaxed);
+            }
+            None => {
+                self.error = None;
+                self.failed = 0;
+                self.order.clear();
+                self.arrange(m);
+                self.start(ffmpeg, bank, m);
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(v) = self.voice.take() {
+            v.paused.store(false, Ordering::Relaxed);
+            v.end(Duration::from_millis(if self.paused { 0 } else { 400 }));
+        }
+        self.paused = false;
+    }
+
+    /// Plays this song of the list now.
+    pub fn pick(&mut self, ffmpeg: &Path, bank: &Bank, m: &Music, path: &str) {
+        self.error = None;
+        self.failed = 0;
+        self.arrange(m);
+        if let Some(i) = self.order.iter().position(|p| p == path) {
+            self.at = i;
+            self.start(ffmpeg, bank, m);
+        }
+    }
+
+    pub fn next(&mut self, ffmpeg: &Path, bank: &Bank, m: &Music) {
+        self.arrange(m);
+        self.at += 1;
+        if self.at >= self.order.len() {
+            // Round again, in a new order when shuffling.
+            let last = self.order.last().cloned();
+            self.order.clear();
+            self.arrange(m);
+            if self.order.len() > 1 && self.order.first() == last.as_ref() {
+                self.order.rotate_left(1);
+            }
+        }
+        self.start(ffmpeg, bank, m);
+    }
+
+    fn start(&mut self, ffmpeg: &Path, bank: &Bank, m: &Music) {
+        self.stop();
+        if let Some(p) = self.order.get(self.at) {
+            self.voice = Some(bank.play(ffmpeg, p, m.volume, false, m.duck, false));
+        }
+    }
+
+    /// Brings the order in line with the list, staying on the current song.
+    fn arrange(&mut self, m: &Music) {
+        let same = self.shuffled == m.shuffle && self.order.len() == m.files.len() && {
+            let (mut a, mut b): (Vec<_>, Vec<_>) = (self.order.iter().collect(), m.files.iter().collect());
+            if m.shuffle {
+                a.sort();
+                b.sort();
+            }
+            a == b
+        };
+        if same {
+            return;
+        }
+        let now = self.order.get(self.at).cloned();
+        self.order = m.files.clone();
+        self.shuffled = m.shuffle;
+        if m.shuffle {
+            let mut r = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+            for i in (1..self.order.len()).rev() {
+                r ^= r << 13;
+                r ^= r >> 7;
+                r ^= r << 17;
+                self.order.swap(i, (r % (i as u64 + 1)) as usize);
+            }
+        }
+        self.at = now.and_then(|n| self.order.iter().position(|p| *p == n)).unwrap_or(0).min(self.order.len());
+    }
+
+    /// Goes on to the next song at the end of one, and follows the settings.
+    /// Called every UI frame.
+    pub fn sync(&mut self, ffmpeg: &Path, bank: &Bank, m: &Music) {
+        let Some(v) = &self.voice else { return };
+        v.set_volume(m.volume);
+        v.duck.store(m.duck, Ordering::Relaxed);
+        if m.files.is_empty() {
+            self.stop();
+            return;
+        }
+        let removed = self.song().is_some_and(|s| !m.files.iter().any(|f| f == s));
+        if v.over() {
+            match v.error() {
+                Some(e) => {
+                    self.failed += 1;
+                    self.error = Some(format!("Couldn't play {}: {e}", file_name(self.song().unwrap_or(""))));
+                    if self.failed >= m.files.len() {
+                        self.voice = None;
+                        return;
+                    }
+                }
+                None => self.failed = 0,
+            }
+            self.next(ffmpeg, bank, m);
+        } else if removed {
+            let at = self.at;
+            self.arrange(m);
+            self.at = at.min(self.order.len() - 1);
+            self.start(ffmpeg, bank, m);
+        } else {
+            self.arrange(m);
         }
     }
 }
@@ -662,6 +910,8 @@ fn read_pam(r: &mut impl BufRead) -> Option<Img> {
 /// Files the pickers offer.
 pub const VIDEO_FILES: [&str; 8] = ["mp4", "mov", "webm", "mkv", "avi", "m4v", "gif", "apng"];
 
+pub const SOUND_FILES: [&str; 8] = ["mp3", "wav", "ogg", "opus", "flac", "m4a", "aac", "wma"];
+
 /// A file's name, for lists.
 pub fn file_name(path: &str) -> String {
     PathBuf::from(path).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string()
@@ -726,6 +976,60 @@ mod tests {
         eprintln!("flashes {flashes:.2?}\nbeeps {beeps:.2?}\napart (ms) {apart:?}");
         assert!(flashes.len() >= 14 && apart.iter().all(|a| a.abs() <= 70), "{apart:?}");
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Songs follow one another, round and round; a broken one is skipped;
+    /// a clip plays over them.
+    #[test]
+    #[ignore]
+    fn music_goes_on_and_clips_play_over_it() {
+        let song = |n: &str, hz: u32| make(n, &["-f", "lavfi", "-i", &format!("sine={hz}:d=1"), "-c:a", "libmp3lame"]);
+        let (a, b, clip) = (song("one.mp3", 300), song("two.mp3", 500), song("clip.mp3", 900));
+        let ff = ffmpeg();
+        let bank = Bank::new();
+        let m = Music { files: vec![a.clone(), "C:/nope/missing.mp3".into(), b.clone()], volume: 1.0, ..Default::default() };
+        let mut j = Jukebox::default();
+        j.toggle(&ff, &bank, &m);
+        let mut board = Board::default();
+        let (mut heard, mut loudest) = (Vec::new(), 0f32);
+        let (t0, mut n) = (Instant::now(), 0u32);
+        while t0.elapsed() < Duration::from_millis(4500) {
+            j.sync(&ff, &bank, &m);
+            board.tidy();
+            if let Some(s) = j.song().map(file_name) {
+                if heard.last() != Some(&s) {
+                    heard.push(s);
+                }
+            }
+            if n == 50 {
+                board.play(&ff, &bank, 1, &clip, 1.0);
+            }
+            if let Some(s) = bank.pull(960, 1.0) {
+                loudest = s.iter().fold(loudest, |m, x| m.max(x.abs()));
+            }
+            n += 1;
+            std::thread::sleep((t0 + Duration::from_millis(10) * n).saturating_duration_since(Instant::now()));
+        }
+        eprintln!("{heard:?}, loudest {loudest}");
+        assert!(heard.len() >= 5 && heard[0] == file_name(&a) && heard[2] == file_name(&b) && heard[3] == file_name(&a), "{heard:?}");
+        // One tone peaks at about 2900: both together are louder.
+        assert!(loudest > 4500.0 && !board.any());
+        j.toggle(&ff, &bank, &m);
+        assert!(!j.playing() && j.song().is_some());
+        for p in [a, b, clip] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn shuffles_every_song_once() {
+        let m = Music { files: (0..20).map(|i| i.to_string()).collect(), shuffle: true, ..Default::default() };
+        let mut j = Jukebox::default();
+        j.arrange(&m);
+        assert_ne!(j.order, m.files);
+        let mut o = j.order.clone();
+        o.sort_by_key(|s| s.parse::<u32>().unwrap());
+        assert_eq!(o, m.files);
     }
 
     /// A see-through WebM with sound plays: pictures at 30 a second, the

@@ -490,6 +490,7 @@ enum Screen {
     Studio,
     Overlays,
     Chat,
+    Sounds,
     Destinations,
     Consoles,
     Settings,
@@ -553,6 +554,8 @@ pub struct ConsoleCastApp {
     /// Video files in scenes, and every sound file playing.
     videos: crate::media::Videos,
     files: Arc<crate::media::Bank>,
+    board: crate::media::Board,
+    jukebox: crate::media::Jukebox,
     /// Chat messages and alerts, from `chat`.
     chat_feed: Arc<crate::chat::Feed>,
     chat: Option<crate::chat::TwitchChat>,
@@ -688,6 +691,8 @@ impl ConsoleCastApp {
             pages,
             videos,
             files,
+            board: Default::default(),
+            jukebox: Default::default(),
             chat_feed,
             chat: None,
             chat_typed: None,
@@ -1142,6 +1147,8 @@ impl ConsoleCastApp {
             "overlays_hidden": self.cfg.overlays_hidden,
             "scene": self.cfg.scene,
             "scenes": self.cfg.scenes.iter().map(|s| serde_json::json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
+            "sounds": self.cfg.sounds.iter().map(|s| serde_json::json!({ "id": s.id, "name": s.name, "playing": self.board.is_playing(s.id) })).collect::<Vec<_>>(),
+            "music": { "songs": self.cfg.music.files.len(), "playing": self.jukebox.playing(), "name": self.jukebox.song().map(crate::media::file_name).unwrap_or_default() },
             "source_ready": self.conn() == Conn::Connected,
             "connecting": self.waking.is_some() || self.conn() == Conn::Connecting,
             "error": self.error.clone().unwrap_or_default(),
@@ -1174,6 +1181,24 @@ impl ConsoleCastApp {
                 self.save();
             }
             HotkeyAction::Scene(id) => self.switch_scene(id),
+            HotkeyAction::Sound(id) => self.play_sound(id),
+            HotkeyAction::StopSounds => self.board.stop_all(),
+            HotkeyAction::ToggleMusic => {
+                if let Some(ff) = &self.ffmpeg {
+                    self.jukebox.toggle(ff, &self.files, &self.cfg.music);
+                }
+            }
+            HotkeyAction::NextSong => {
+                if let Some(ff) = self.ffmpeg.as_ref().filter(|_| self.jukebox.song().is_some()) {
+                    self.jukebox.next(ff, &self.files, &self.cfg.music);
+                }
+            }
+        }
+    }
+
+    fn play_sound(&mut self, id: u64) {
+        if let (Some(ff), Some(s)) = (&self.ffmpeg, self.cfg.sounds.iter().find(|s| s.id == id)) {
+            self.board.play(ff, &self.files, id, &s.path, s.volume);
         }
     }
 
@@ -1591,6 +1616,20 @@ impl ConsoleCastApp {
         for a in self.hotkeys.take_fired() {
             self.hotkey(a);
         }
+        // Clips, music, and the sounds of alerts that just came up.
+        self.board.tidy();
+        if let Some(ff) = &self.ffmpeg {
+            self.jukebox.sync(ff, &self.files, &self.cfg.music);
+            for k in self.overlays.popped.lock().unwrap().drain(..) {
+                let s = &self.cfg.chat.alerts.sounds;
+                if !s.of(&k).is_empty() {
+                    self.files.play(ff, s.of(&k), s.volume, false, false, false);
+                }
+            }
+        }
+        if self.board.any() || self.jukebox.playing() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         // Every scene's web pages keep running (an alert box stays connected).
         let pages: Vec<(crate::browser::Key, crate::browser::Page)> = self
             .cfg
@@ -1791,6 +1830,7 @@ impl eframe::App for ConsoleCastApp {
                     Screen::Overlays => self.overlays_screen(ui),
                     Screen::Settings => self.settings_screen(ui),
                     Screen::Chat => self.chat_screen(ui),
+                    Screen::Sounds => self.sounds_screen(ui),
                     Screen::Destinations => self.destinations_screen(ui),
                     Screen::Consoles => self.consoles_screen(ui),
                 }
@@ -1834,6 +1874,7 @@ enum Icon {
     Camera,
     Layers,
     Chat,
+    Note,
     Globe,
     Gamepad,
     Gear,
@@ -1861,14 +1902,16 @@ impl ConsoleCastApp {
             (Icon::Camera, "Camera & mic", self.screen == Screen::Studio),
             (Icon::Layers, "Scenes", self.screen == Screen::Overlays),
             (Icon::Chat, "Chat and alerts", self.screen == Screen::Chat),
+            (Icon::Note, "Sounds and music", self.screen == Screen::Sounds),
             (Icon::Globe, "Destinations", self.screen == Screen::Destinations),
             (Icon::Gamepad, "Consoles", matches!(self.screen, Screen::Consoles | Screen::Pairing)),
             (Icon::Gear, "Settings", self.screen == Screen::Settings),
             (Icon::Chart, "Stats", self.show_stats),
             (Icon::Log, "Log", self.show_log),
         ];
+        let gap = ((rect.height() - 108.0 - 26.0) / (items.len() - 1) as f32).clamp(44.0, 54.0);
         for (i, (icon, tip, active)) in items.into_iter().enumerate() {
-            let r = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 108.0 + i as f32 * 54.0), Vec2::splat(44.0));
+            let r = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 108.0 + i as f32 * gap), Vec2::splat(44.0));
             let resp = ui.interact(r, egui::Id::unique(("lb-nav", i)), Sense::click()).on_hover_text(tip);
             let bg = if active { RAISED } else if resp.hovered() { PANEL } else { Color32::TRANSPARENT };
             painter.rect_filled(r, 12.0, bg);
@@ -1888,6 +1931,7 @@ impl ConsoleCastApp {
                     Icon::Camera => self.screen = Screen::Studio,
                     Icon::Layers => self.screen = Screen::Overlays,
                     Icon::Chat => self.screen = Screen::Chat,
+                    Icon::Note => self.screen = Screen::Sounds,
                     Icon::Gear => self.screen = Screen::Settings,
                     Icon::Chart => self.show_stats = !self.show_stats,
                     Icon::Globe => self.screen = Screen::Destinations,
@@ -3835,6 +3879,38 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool) -> egui::Response {
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
+/// The keys of a hotkey: click, then press new ones (× clears them). For a
+/// right-to-left row. True when cleared.
+fn hotkey_button(ui: &mut egui::Ui, keys: &mut String, a: HotkeyAction, capturing: &mut Option<HotkeyAction>) -> bool {
+    let mut cleared = false;
+    if !keys.is_empty() && ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(MUTED)).frame(false)).on_hover_text("No hotkey").clicked() {
+        keys.clear();
+        cleared = true;
+    }
+    let picking = *capturing == Some(a);
+    let text = if picking { "Press the keys…".to_string() } else if keys.is_empty() { "None".to_string() } else { hotkeys::display(keys) };
+    let b = egui::Button::new(RichText::new(text).size(13.0).color(if picking { BG } else { TEXT }))
+        .fill(if picking { ACCENT } else { RAISED })
+        .stroke(Stroke::new(1.0, FIELD_BORDER))
+        .corner_radius(8)
+        .min_size(Vec2::new(110.0, 28.0));
+    if ui.add(b).on_hover_text("Hotkey: click, then press the keys (Esc cancels)").clicked() {
+        *capturing = if picking { None } else { Some(a) };
+    }
+    cleared
+}
+
+/// A volume slider, 0 to 150%.
+fn volume_row(ui: &mut egui::Ui, v: &mut f32) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Volume").size(12.0).color(LABEL));
+        let changed = ui.add(egui::Slider::new(v, 0.0..=1.5).show_value(false)).changed();
+        ui.label(RichText::new(format!("{:.0}%", *v * 100.0)).size(12.0).color(MUTED));
+        changed
+    })
+    .inner
+}
+
 fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Label::new(RichText::new(text).size(12.0).strong().color(ACCENT)).sense(Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -4085,6 +4161,13 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
             for dx in [-4.0, 0.0, 4.0] {
                 p.circle_filled(body.center() + Vec2::new(dx, 0.0), 1.1, color);
             }
+        }
+        Icon::Note => {
+            for dx in [-4.5f32, 6.0] {
+                p.circle_stroke(c + Vec2::new(dx - 2.0, 6.0), 2.6, s);
+                p.line_segment([c + Vec2::new(dx + 0.6, 6.0), c + Vec2::new(dx + 0.6, -7.5 - dx * 0.15)], s);
+            }
+            p.line_segment([c + Vec2::new(-3.9, -6.8), c + Vec2::new(6.6, -8.4)], s);
         }
         Icon::Gamepad => {
             let body = Rect::from_center_size(c, Vec2::new(20.0, 12.0));
@@ -5406,21 +5489,7 @@ impl ConsoleCastApp {
             ui.label(RichText::new("Hotkey").size(13.0).color(LABEL));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
-                let a = HotkeyAction::Scene(id);
-                if !sc.keys.is_empty() && ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(MUTED)).frame(false)).on_hover_text("No hotkey").clicked() {
-                    sc.keys.clear();
-                    dirty = true;
-                }
-                let picking = self.capturing == Some(a);
-                let text = if picking { "Press the keys…".to_string() } else if sc.keys.is_empty() { "None".to_string() } else { hotkeys::display(&sc.keys) };
-                let b = egui::Button::new(RichText::new(text).size(13.0).color(if picking { BG } else { TEXT }))
-                    .fill(if picking { ACCENT } else { RAISED })
-                    .stroke(Stroke::new(1.0, FIELD_BORDER))
-                    .corner_radius(8)
-                    .min_size(Vec2::new(110.0, 28.0));
-                if ui.add(b).on_hover_text("Click, then press the keys (Esc cancels)").clicked() {
-                    self.capturing = if picking { None } else { Some(a) };
-                }
+                dirty |= hotkey_button(ui, &mut sc.keys, HotkeyAction::Scene(id), &mut self.capturing);
             });
         });
         if delete {
@@ -5646,11 +5715,7 @@ impl ConsoleCastApp {
                 if let Some(e) = self.videos.error((scene_id, o.id)) {
                     ui.label(RichText::new(e).size(12.0).color(RED_SOFT));
                 }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Volume").size(12.0).color(LABEL));
-                    dirty |= ui.add(egui::Slider::new(&mut o.volume, 0.0..=1.5).show_value(false)).changed();
-                    ui.label(RichText::new(format!("{:.0}%", o.volume * 100.0)).size(12.0).color(MUTED));
-                });
+                dirty |= volume_row(ui, &mut o.volume);
                 field_label(ui, "At the end");
                 let cur = crate::media::VideoEnd::ALL.iter().position(|e| *e == o.at_end).unwrap_or(0);
                 ui.scope(|ui| {
@@ -5869,7 +5934,7 @@ impl ConsoleCastApp {
             if msgs.is_empty() {
                 ui.label(RichText::new(if self.cfg.chat.on { "No messages yet." } else { "Turn chat on to see your Twitch chat here." }).size(13.0).color(DIM));
             }
-            egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("messages").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 for m in &msgs {
                     let mut job = egui::text::LayoutJob::default();
@@ -5891,7 +5956,7 @@ impl ConsoleCastApp {
             .show(&mut rui, |ui| {
                 ui.set_width(ASIDE_W - 34.0);
                 ui.set_height(right.height() - 46.0);
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("chat-panel").auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_width(ASIDE_W - 46.0);
                     self.chat_panel(ui);
                 });
@@ -5944,6 +6009,27 @@ impl ConsoleCastApp {
                 dirty |= ui.add(egui::DragValue::new(&mut f.min_bits).range(1..=100_000).suffix(" bits")).changed();
             });
         }
+        field_label(ui, "Their sounds");
+        let snd = &mut f.sounds;
+        for (label, path) in [("Subs", &mut snd.sub), ("Gifts", &mut snd.gift), ("Raids", &mut snd.raid), ("Bits", &mut snd.bits)] {
+            ui.horizontal(|ui| {
+                ui.add_sized([44.0, 18.0], egui::Label::new(RichText::new(label).size(12.0).color(LABEL)));
+                if link_button(ui, if path.is_empty() { "Choose…" } else { "Change…" }).clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Sound", &crate::media::SOUND_FILES).set_title("Choose a sound").pick_file() {
+                        *path = p.to_string_lossy().into_owned();
+                        dirty = true;
+                    }
+                }
+                if !path.is_empty() {
+                    if ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(MUTED)).frame(false)).on_hover_text("No sound").clicked() {
+                        path.clear();
+                        dirty = true;
+                    }
+                    ui.add(egui::Label::new(RichText::new(crate::media::file_name(path)).size(12.0).color(MUTED)).truncate());
+                }
+            });
+        }
+        dirty |= volume_row(ui, &mut snd.volume);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Try one:").size(12.0).color(LABEL));
             test_alert_buttons(ui, &self.chat_feed);
@@ -5956,6 +6042,188 @@ impl ConsoleCastApp {
                 ui.label(RichText::new(r).size(12.0).color(LABEL));
             }
         }
+        if dirty {
+            self.settings_dirty = true;
+        }
+    }
+
+    fn sounds_screen(&mut self, ui: &mut egui::Ui) {
+        let on = self.conn() == Conn::Connected;
+        let (text, color) = if on { ("Viewers can hear these", OK_GREEN) } else { ("Heard once your console is connected", DIM) };
+        self.header(ui, "Sounds and music", "Clips to play with a click, a hotkey or your phone, and music in the background", |ui| status_pill(ui, text, color, PANEL));
+        ui.add_space(20.0);
+        let avail = ui.available_rect_before_wrap();
+        let left = Rect::from_min_max(avail.min, Pos2::new(avail.right() - ASIDE_W - 20.0, avail.bottom()));
+        let right = Rect::from_min_max(Pos2::new(avail.right() - ASIDE_W, avail.top()), avail.max);
+        for (rect, music) in [(left, false), (right, true)] {
+            let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::LEFT)));
+            egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(20)
+                .inner_margin(egui::Margin { left: 22, right: 10, top: 22, bottom: 22 })
+                .show(&mut pui, |ui| {
+                    ui.set_width(rect.width() - 34.0);
+                    ui.set_height(rect.height() - 46.0);
+                    egui::ScrollArea::vertical().id_salt(music).auto_shrink([false, false]).show(ui, |ui| {
+                        ui.set_width(rect.width() - 46.0);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        if music { self.music_panel(ui) } else { self.board_panel(ui) }
+                    });
+                });
+        }
+    }
+
+    fn board_panel(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Soundboard").font(heading(18.0)).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                if link_button(ui, "+ Add sounds").clicked() {
+                    for p in rfd::FileDialog::new().add_filter("Sound", &crate::media::SOUND_FILES).set_title("Choose sounds").pick_files().unwrap_or_default() {
+                        let id = self.cfg.sounds.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                        let name = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.cfg.sounds.push(config::Sound { id, name, path: p.to_string_lossy().into_owned(), ..Default::default() });
+                        dirty = true;
+                    }
+                }
+                if self.board.any() {
+                    ui.add_space(10.0);
+                    if link_button(ui, "Stop all").clicked() {
+                        self.board.stop_all();
+                    }
+                }
+            });
+        });
+        if self.cfg.sounds.is_empty() {
+            ui.label(RichText::new("Add sound files (MP3, WAV, OGG…) to play during your stream. Each gets its own volume and hotkey.").size(13.0).color(DIM));
+        }
+        let (mut remove, mut play) = (None, None);
+        for (i, s) in self.cfg.sounds.iter_mut().enumerate() {
+            let playing = self.board.is_playing(s.id);
+            egui::Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1.0, if playing { ACCENT } else { BORDER }))
+                .corner_radius(12)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 8.0);
+                    ui.horizontal(|ui| {
+                        let b = egui::Button::new(RichText::new(if playing { "Stop" } else { "Play" }).size(13.0).color(if playing { TEXT } else { BG }))
+                            .fill(if playing { RAISED } else { ACCENT })
+                            .corner_radius(8)
+                            .min_size(Vec2::new(54.0, 40.0));
+                        if ui.add(b).clicked() {
+                            play = Some((s.id, !playing));
+                        }
+                        dirty |= ui.add(field(&mut s.name, "Name").char_limit(40).desired_width((ui.available_width() - 350.0).max(80.0))).changed();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(MUTED)).frame(false)).on_hover_text("Remove this sound").clicked() {
+                                remove = Some(i);
+                            }
+                            dirty |= hotkey_button(ui, &mut s.keys, HotkeyAction::Sound(s.id), &mut self.capturing);
+                            ui.label(RichText::new(format!("{:.0}%", s.volume * 100.0)).size(12.0).color(MUTED));
+                            ui.spacing_mut().slider_width = 90.0;
+                            if ui.add(egui::Slider::new(&mut s.volume, 0.0..=1.5).show_value(false)).changed() {
+                                self.board.set_volume(s.id, s.volume);
+                                dirty = true;
+                            }
+                        });
+                    });
+                    if let Some(e) = self.board.errors.get(&s.id) {
+                        ui.label(RichText::new(format!("Couldn't play it: {e}")).size(12.0).color(RED_SOFT));
+                    }
+                });
+        }
+        match play {
+            Some((id, true)) => self.play_sound(id),
+            Some((id, false)) => self.board.stop(id),
+            None => {}
+        }
+        if let Some(i) = remove {
+            let s = self.cfg.sounds.remove(i);
+            self.board.stop(s.id);
+            dirty = true;
+        }
+        if dirty {
+            self.settings_dirty = true;
+        }
+    }
+
+    fn music_panel(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+        ui.label(RichText::new("Music").font(heading(18.0)).color(TEXT));
+        let ff = self.ffmpeg.clone();
+        let playing = self.jukebox.playing();
+        let song = self.jukebox.song().map(String::from);
+        if let Some(s) = &song {
+            ui.add(egui::Label::new(RichText::new(crate::media::file_name(s)).size(13.0).color(if playing { TEXT } else { MUTED })).truncate());
+        }
+        if let (Some(ff), false) = (&ff, self.cfg.music.files.is_empty()) {
+            ui.horizontal(|ui| {
+                if pill_button(ui, if playing { "Pause" } else { "Play" }).clicked() {
+                    self.jukebox.toggle(ff, &self.files, &self.cfg.music);
+                }
+                if song.is_some() {
+                    if pill_button(ui, "Next").clicked() {
+                        self.jukebox.next(ff, &self.files, &self.cfg.music);
+                    }
+                    if pill_button(ui, "Stop").clicked() {
+                        self.jukebox.stop();
+                    }
+                }
+            });
+        }
+        if let Some(e) = &self.jukebox.error {
+            ui.label(RichText::new(e).size(12.0).color(RED_SOFT));
+        }
+        let m = &mut self.cfg.music;
+        dirty |= volume_row(ui, &mut m.volume);
+        dirty |= switch_row(ui, "Shuffle", &mut m.shuffle, true);
+        dirty |= switch_row(ui, "Turn down while I talk", &mut m.duck, true);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            field_label(ui, "Songs");
+            if link_button(ui, "+ Files").clicked() {
+                for p in rfd::FileDialog::new().add_filter("Sound", &crate::media::SOUND_FILES).set_title("Choose songs").pick_files().unwrap_or_default() {
+                    m.add(p);
+                    dirty = true;
+                }
+            }
+            if link_button(ui, "+ Folder").clicked() {
+                if let Some(d) = rfd::FileDialog::new().set_title("Choose a folder of songs").pick_folder() {
+                    m.add_folder(&d);
+                    dirty = true;
+                }
+            }
+        });
+        let (mut remove, mut pick) = (None, None);
+        for (i, f) in m.files.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    if ui.add(egui::Button::new(RichText::new(DISMISS_GLYPH).color(MUTED)).frame(false)).on_hover_text("Remove from the list").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let c = if song.as_deref() == Some(f) { ACCENT } else { LABEL };
+                        let l = egui::Label::new(RichText::new(crate::media::file_name(f)).size(13.0).color(c)).truncate().sense(Sense::click());
+                        if ui.add(l).on_hover_text("Click to play").clicked() {
+                            pick = Some(f.clone());
+                        }
+                    });
+                });
+            });
+        }
+        if let Some(i) = remove {
+            m.files.remove(i);
+            dirty = true;
+        }
+        if let (Some(p), Some(ff)) = (pick, &ff) {
+            self.jukebox.pick(ff, &self.files, &self.cfg.music, &p);
+        }
+        ui.label(RichText::new("Copyrighted music can get a stream muted or taken down. Use music you're allowed to stream.").size(12.0).color(DIM));
         if dirty {
             self.settings_dirty = true;
         }

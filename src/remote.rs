@@ -7,6 +7,7 @@
 //! → {"op":"hello","password":"…"}       ← {"type":"status",…}
 //! → {"op":"scene","id":3}  {"op":"record"}  {"op":"replay"}  {"op":"save_replay"}
 //!   {"op":"mute"}  {"op":"camera"}  {"op":"overlays"}  {"op":"connect"}  {"op":"go_live"}  {"op":"stop_live"}
+//!   {"op":"sound","id":1}  {"op":"stop_sounds"}  {"op":"music"}  {"op":"next_song"}
 //! ← {"type":"status",…} whenever it changes; {"type":"error","message":…}
 //! ```
 
@@ -179,6 +180,10 @@ fn socket(mut ws: tungstenite::WebSocket<TcpStream>, shared: &Shared) {
                     }
                     let cmd = match op {
                         "scene" => v["id"].as_u64().map(|id| Command::Do(HotkeyAction::Scene(id))),
+                        "sound" => v["id"].as_u64().map(|id| Command::Do(HotkeyAction::Sound(id))),
+                        "stop_sounds" => Some(Command::Do(HotkeyAction::StopSounds)),
+                        "music" => Some(Command::Do(HotkeyAction::ToggleMusic)),
+                        "next_song" => Some(Command::Do(HotkeyAction::NextSong)),
                         "record" => Some(Command::Do(HotkeyAction::ToggleRecording)),
                         "replay" => Some(Command::Do(HotkeyAction::ToggleReplay)),
                         "save_replay" => Some(Command::Do(HotkeyAction::SaveReplay)),

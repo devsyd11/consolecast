@@ -157,8 +157,10 @@ delete your own. Each scene has:
 - Alerts: add an Alerts overlay and new subs, gifted subs, raids and bits from
   your Twitch chat pop up on stream, one after another. Pick which ones under
   Chat and alerts, and try each with its test button.
+  Each kind can have its own sound.
 - Phone remote: switch it on under Settings and open the address it shows on
-  your phone (same Wi-Fi) to connect the console, switch scenes, record, save replays, mute the mic
+  your phone (same Wi-Fi) to connect the console, switch scenes, record, save
+  replays, play sounds and music, mute the mic
   and go live. It needs the password it shows. Other programs (a Stream Deck
   plugin, say) can use the same WebSocket: see `src/remote.rs`.
 - What's behind them: the game, or a colour or picture that hides it.
@@ -174,6 +176,16 @@ scene and get it ready while the stream keeps the current one, then press
 **Switch**. Scenes show on the stream, in recordings and in replays. While
 live, changes show right away. If no scene had a cover or overlays when you
 went live, they join the next time you go live.
+
+**Sounds and music.** Open **Sounds and music** (the notes in the sidebar):
+
+- **Soundboard**: add sound files and play them with a click, a hotkey for
+  each, or from your phone.
+- **Music**: a list of songs that plays round and round, with shuffle. It can
+  turn itself down while you talk. Only use music you're allowed to stream.
+
+They go into the stream, recordings and replays while your console (or
+capture) is connected.
 
 **Recording and replays.** On the Stream screen, once the console is
 connected:

@@ -67,6 +67,8 @@ struct Wanted {
 pub struct Overlays {
     pub sprite: SpriteSlot,
     pub boxes: Boxes,
+    /// Alerts that just came on screen (for their sounds).
+    pub popped: Arc<Mutex<Vec<EventKind>>>,
     wanted: Arc<Mutex<Wanted>>,
     version: Arc<AtomicU64>,
     last: Option<(Vec<OverlayItem>, bool, Backdrop)>,
@@ -82,8 +84,10 @@ impl Overlays {
         let boxes: Boxes = Arc::new(Mutex::new(Vec::new()));
         let wanted = Arc::new(Mutex::new(Wanted { scene: 0, items: Vec::new(), hidden: false, back: Backdrop::None, ffmpeg: None, trans: Transition::default() }));
         let version = Arc::new(AtomicU64::new(0));
+        let popped = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
+            let popped = popped.clone();
             let (sprite, boxes, wanted, version, stop) = (sprite.clone(), boxes.clone(), wanted.clone(), version.clone(), stop.clone());
             std::thread::spawn(move || {
                 let mut cache = Cache::default();
@@ -132,6 +136,9 @@ impl Overlays {
                         let shape = |id: u64| videos.shape((scene, id));
                         let (rgba, b) = render(&items, hidden, &back, ffmpeg.as_deref(), &mut cache, &page, &shape, &chat);
                         *boxes.lock().unwrap() = b;
+                        if let Some(k) = cache.alert.fresh.take() {
+                            popped.lock().unwrap().push(k);
+                        }
                         cur = Arc::new(rgba);
                         if scene != drawn_scene {
                             // Starts from what viewers see now, even half way
@@ -157,14 +164,16 @@ impl Overlays {
                         drop(s);
                         ctx.request_repaint();
                     }
-                    let pause = if shows(OverlayKind::Video) {
+                    let pause = if change.is_some() {
+                        Duration::from_millis(33).saturating_sub(began.elapsed())
+                    } else if shows(OverlayKind::Video) {
                         Duration::from_millis(4)
-                    } else if change.is_some() { Duration::from_millis(33).saturating_sub(began.elapsed()) } else { Duration::from_millis(20) };
+                    } else { Duration::from_millis(20) };
                     std::thread::sleep(pause);
                 }
             })
         };
-        Overlays { sprite, boxes, wanted, version, last: None, scene: 0, trans: Transition::default(), stop, thread: Some(thread) }
+        Overlays { sprite, boxes, popped, wanted, version, last: None, scene: 0, trans: Transition::default(), stop, thread: Some(thread) }
     }
 
     /// Follows the settings (cheap when nothing changed).
@@ -227,6 +236,8 @@ struct AlertState {
     seen: Option<u64>,
     queue: VecDeque<ChatEvent>,
     now: Option<(ChatEvent, Instant)>,
+    /// The one that just came on, until it's told (see `Overlays::popped`).
+    fresh: Option<EventKind>,
 }
 
 impl AlertState {
@@ -254,6 +265,9 @@ impl AlertState {
                 self.queue.pop_front();
             }
             self.now = self.queue.pop_front().map(|e| (e, Instant::now()));
+            if let Some((e, _)) = &self.now {
+                self.fresh = Some(e.kind.clone());
+            }
         }
         self.now.as_ref().map(|(e, t)| (e.clone(), t.elapsed().as_secs_f32() / secs))
     }
