@@ -26,12 +26,7 @@ pub struct CaptureSource {
 }
 
 fn command(ffmpeg: &Path) -> Command {
-    let mut c = Command::new(ffmpeg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
-    }
+    let mut c = crate::child::command(ffmpeg);
     c.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
     c
 }

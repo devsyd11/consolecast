@@ -14,7 +14,7 @@ use crate::transition::{Transition, TransitionKind, blend};
 use eframe::egui;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -744,12 +744,7 @@ fn text_image(text: &str, px: u32, color: [u8; 3]) -> Option<Img> {
 
 /// Reads a picture through ffmpeg, `h` pixels tall (width keeps its shape).
 fn load_image(ffmpeg: &Path, path: &str, h: u32) -> Option<Img> {
-    let mut c = Command::new(ffmpeg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
-    }
+    let mut c = crate::child::command(ffmpeg);
     let out = c
         .args(["-hide_banner", "-loglevel", "error", "-i", path])
         .args(["-frames:v", "1", "-vf", &format!("scale=-1:{h}:flags=lanczos"), "-pix_fmt", "rgba", "-c:v", "pam", "-f", "image2pipe", "pipe:1"])
@@ -762,12 +757,7 @@ fn load_image(ffmpeg: &Path, path: &str, h: u32) -> Option<Img> {
 
 /// A picture scaled and cropped to fill the whole canvas.
 fn load_cover(ffmpeg: &Path, path: &str) -> Option<Img> {
-    let mut c = Command::new(ffmpeg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
-    }
+    let mut c = crate::child::command(ffmpeg);
     let (w, h) = CANVAS;
     let vf = format!("scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}");
     let out = c

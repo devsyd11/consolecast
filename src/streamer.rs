@@ -33,8 +33,6 @@ use std::time::{Duration, Instant};
 pub const PREVIEW_W: usize = 1280;
 pub const PREVIEW_H: usize = 720;
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// ffmpeg's file name on this OS.
 pub const FFMPEG_EXE: &str = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
@@ -190,36 +188,7 @@ pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
 }
 
 fn command(ffmpeg: &Path) -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new(ffmpeg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(unix)]
-    {
-        // libchiaki opens its PS5 sockets without close-on-exec, so ffmpeg
-        // would inherit them and keep the PS5 connection half open after
-        // ConsoleCast ends the session (the next connect then fails with
-        // "Unknown Session Request Error"). Mark every inherited descriptor
-        // past stdin/stdout/stderr close-on-exec in the child before exec.
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            c.pre_exec(|| {
-                let max = match libc::sysconf(libc::_SC_OPEN_MAX) {
-                    n if n > 0 => n.min(65_536) as libc::c_int,
-                    _ => 4096,
-                };
-                for fd in 3..max {
-                    // Only fcntl: async-signal-safe, fine between fork and exec.
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                }
-                Ok(())
-            });
-        }
-    }
-    c
+    crate::child::command(ffmpeg)
 }
 
 /// Hardware encoders to try on this OS, best first.
