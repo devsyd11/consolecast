@@ -10,12 +10,12 @@ capped at its 6 Mbps limit). If one platform drops, the others stay live.
 It runs on **Windows** and **macOS**. You keep playing on your TV
 with your controller as usual.
 
-![A tour of ConsoleCast: the Consoles, Stream and Destinations screens, then a framed webcam on the Camera & mic screen](docs/demo.gif)
+![A tour of ConsoleCast: Get started leads from the first picture to a live stream, with a framed webcam and a scene change on the way](docs/demo.gif)
 
-*The tour shows the Consoles, Stream and Destinations screens (recorded before the
-sidebar got names; Destinations is now called Platforms). On the Camera & mic
-screen, the webcam goes into the Gamer HUD, Circle, Glitch and Esports frames,
-changes colour and gets a gamertag. The test picture stands in for a webcam.*
+*A first stream with **Get started**: pick what to stream, add a platform, put a
+framed webcam with a gamertag on it, go live, then switch to the Starting soon
+scene and back. It streams one of the computer's screens to a test server; the
+game is a made-up one, and the test picture stands in for a webcam.*
 
 ## How it works
 
