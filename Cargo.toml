@@ -3,7 +3,7 @@ name = "consolecast"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-description = "Stream a PS5 to Facebook Live through Remote Play"
+description = "Stream a PS5 or PS4 to Facebook, Twitch, YouTube, Kick or any RTMP server through Remote Play"
 repository = "https://github.com/devsyd11/consolecast"
 
 [dependencies]
