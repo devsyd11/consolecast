@@ -13,6 +13,7 @@
 //! its sample count, kept in step with `t0` by filling gaps with silence. Both
 //! inputs therefore share one timeline that starts at zero (-copyts keeps it).
 
+use crate::transition::Glide;
 use crate::config::{Codec, EncSpeed, Quality};
 use crate::flv;
 use crate::h264;
@@ -455,8 +456,8 @@ pub struct Layer {
     pub fps: u32,
     pub rect: Option<[f32; 4]>,
     pub sprite: SpriteSlot,
-    /// While set, viewers get a see-through picture (a scene without it).
-    pub hidden: Option<Arc<AtomicBool>>,
+    /// How solid it is, 0..1 (0 in a scene without it).
+    pub shown: Option<Arc<Glide>>,
 }
 
 impl Layer {
@@ -496,12 +497,12 @@ pub struct CamOverlay {
     pub size: (u32, u32),
     pub rect: [f32; 4],
     pub sprite: SpriteSlot,
-    pub hidden: Option<Arc<AtomicBool>>,
+    pub shown: Option<Arc<Glide>>,
 }
 
 impl CamOverlay {
     pub fn layer(&self) -> Layer {
-        Layer { size: self.size, fps: CAM_FPS, rect: Some(self.rect), sprite: self.sprite.clone(), hidden: self.hidden.clone() }
+        Layer { size: self.size, fps: CAM_FPS, rect: Some(self.rect), sprite: self.sprite.clone(), shown: self.shown.clone() }
     }
 
     /// (width, height, x, y) of the webcam layer on a `w`×`h` stream.
@@ -1306,7 +1307,7 @@ mod tests {
             size: (sw, sh),
             rect: crate::config::CameraSettings { corner: crate::config::Corner::BottomRight, ..Default::default() }.rect((sw, sh)),
             sprite,
-            hidden: None,
+            shown: None,
         };
         let (ow, oh, x, y) = cam.placement(1280, 720);
         assert_eq!((ow, oh), (200, 132));
@@ -1547,7 +1548,7 @@ mod tests {
             fps: 2,
             rect: None,
             sprite: Arc::new(Mutex::new(Sprite { seq: 1, w: cw, h: ch, rgba: Arc::new(rgba) })),
-            hidden: None,
+            shown: None,
         };
         let rec = dir.join("recording.mp4");
         let _ = std::fs::remove_file(&rec);
@@ -1695,12 +1696,19 @@ fn layer_thread(listener: TcpListener, cam: Layer, t0: Instant, stop: Arc<Atomic
     while !stop.load(Ordering::Relaxed) {
         let due = (t0.elapsed().as_secs_f64() * cam.fps.max(1) as f64) as u64 + 1;
         while sent < due {
-            let pic = if first || cam.hidden.as_ref().is_some_and(|h| h.load(Ordering::Relaxed)) {
+            let shown = cam.shown.as_ref().map_or(1.0, |g| g.now());
+            let mut pic = if first || shown <= 0.0 {
                 blank.clone()
             } else {
                 let s = cam.sprite.lock().unwrap();
                 if s.w == w && s.h == h && s.rgba.len() == blank.len() { s.rgba.clone() } else { blank.clone() }
             };
+            if shown > 0.0 && shown < 1.0 && !first {
+                let k = (shown * 256.0) as u32;
+                for a in Arc::make_mut(&mut pic).iter_mut().skip(3).step_by(4) {
+                    *a = ((*a as u32 * k) >> 8) as u8;
+                }
+            }
             if sock.write_all(&pic).is_err() {
                 return;
             }

@@ -23,6 +23,7 @@ mod replay;
 mod source;
 mod streamer;
 mod toast;
+mod transition;
 mod studio;
 mod sysstats;
 

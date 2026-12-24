@@ -13,6 +13,7 @@ use crate::h264;
 use crate::psn;
 use crate::streamer::{self, Encoder, Mode, Pipeline, Preview, Stats, PREVIEW_H, PREVIEW_W};
 use crate::studio::Studio;
+use crate::transition::Transition;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -530,6 +531,8 @@ pub struct ConsoleCastApp {
     /// Webcam, mic and frames.
     studio: Studio,
     cam_texture: Option<egui::TextureHandle>,
+    /// The last output started takes the overlays smoothly.
+    smooth_out: bool,
     cam_seq: u64,
     mic_meter: VecDeque<f32>,
     /// The streams now running were started with the camera on.
@@ -665,6 +668,7 @@ impl ConsoleCastApp {
             texture: None,
             studio,
             cam_texture: None,
+            smooth_out: false,
             cam_seq: 0,
             mic_meter: VecDeque::from(vec![0.0; 24]),
             live_cam: false,
@@ -889,8 +893,15 @@ impl ConsoleCastApp {
     /// The overlay layer for a stream or recording started now (none while
     /// there are no overlays, so they cost nothing).
     fn gfx_layer(&self) -> Option<streamer::Layer> {
-        let pages = self.cfg.scenes.iter().any(|s| s.has_page());
-        self.cfg.scenes.iter().any(|s| s.has_layer()).then(|| self.overlays.layer(pages))
+        // As often as the liveliest thing in any scene needs.
+        let fps = if self.cfg.has_transition() {
+            crate::overlays::SMOOTH_FPS
+        } else if self.cfg.scenes.iter().any(|s| s.has_page()) {
+            crate::browser::PAGE_FPS
+        } else {
+            crate::overlays::LAYER_FPS
+        };
+        self.cfg.scenes.iter().any(|s| s.has_layer()).then(|| self.overlays.layer(fps))
     }
 
     /// The scene being changed on the Scenes screen.
@@ -971,6 +982,7 @@ impl ConsoleCastApp {
         } else {
             opts.codec = self.cfg.encoding.rec_codec;
         }
+        self.smooth_out = self.cfg.has_transition();
         let mode = Mode::Live { url, kbps, cam, gfx: self.gfx_layer(), container, opts };
         let pipe = Pipeline::start(&ffmpeg, &mode, self.cfg.quality, encoder, audio, self.preview.clone(), stats.clone(), log)
             .map_err(|e| format!("{e:#}"))?;
@@ -1597,12 +1609,12 @@ impl ConsoleCastApp {
                 self.chat = Some(crate::chat::TwitchChat::start(&ch, self.chat_feed.clone()));
             }
         }
-        self.overlays.show(self.cfg.program(), self.cfg.overlays_hidden, self.ffmpeg.as_deref());
+        self.overlays.show(self.cfg.program(), self.cfg.overlays_hidden, self.ffmpeg.as_deref(), self.cfg.scene_transition());
         if self.editing_other() && self.screen == Screen::Overlays {
             let ei = self.edit_index();
             let (frames, feed) = (self.pages.frames(), self.chat_feed.clone());
             let ed = self.editor.get_or_insert_with(|| Overlays::start(ctx.clone(), frames, feed));
-            ed.show(&self.cfg.scenes[ei], self.cfg.overlays_hidden, self.ffmpeg.as_deref());
+            ed.show(&self.cfg.scenes[ei], self.cfg.overlays_hidden, self.ffmpeg.as_deref(), &Transition::default());
             let sp = ed.sprite.lock().unwrap();
             if sp.seq != self.editor_seq && sp.w > 0 && sp.rgba.len() == (sp.w * sp.h * 4) as usize {
                 self.editor_seq = sp.seq;
@@ -1668,12 +1680,10 @@ impl ConsoleCastApp {
         // Webcam and mic follow the settings; the framed webcam → texture.
         // The scene on the stream can hide the camera and mute the game.
         let program = self.cfg.program();
-        self.studio.cam_hidden.store(!program.camera, std::sync::atomic::Ordering::Relaxed);
-        let mut mic = self.cfg.mic.clone();
-        if !program.game_audio {
-            mic.game_volume = 0.0;
-        }
-        self.studio.sync(self.ffmpeg.as_ref(), &self.cfg.camera, &mic, &self.cfg.audio_sources);
+        let over = self.cfg.scene_transition().time();
+        self.studio.cam_shown.to(program.camera as u8 as f32, over);
+        self.hub.mic.scene_gain.to(program.game_audio as u8 as f32, over);
+        self.studio.sync(self.ffmpeg.as_ref(), &self.cfg.camera, &self.cfg.mic, &self.cfg.audio_sources);
         let shows_cam = self.cfg.camera.enabled && matches!(self.screen, Screen::Main | Screen::Studio);
         if shows_cam {
             let sp = self.studio.sprite.lock().unwrap();
@@ -2038,8 +2048,9 @@ impl ConsoleCastApp {
             if !self.live || self.live_gfx {
                 self.paint_overlays(ui, pic, false);
             }
-            if self.cfg.program().camera {
-                self.paint_camera(ui, pic);
+            let shown = self.studio.cam_shown.now();
+            if shown > 0.0 {
+                self.paint_camera(ui, pic, shown);
             }
         } else {
             let waking = self.waking.as_ref().map(|w| (self.cfg.consoles.get(w.console).map(|c| c.label().to_string()).unwrap_or_default(), w.since.elapsed().as_secs()));
@@ -2098,12 +2109,8 @@ impl ConsoleCastApp {
     /// `editing`: the scene being changed on the Scenes screen, rather than
     /// the one on the stream.
     fn paint_overlays(&self, ui: &egui::Ui, pic: Rect, editing: bool) {
-        let (tex, scene) = if editing && self.editing_other() {
-            (&self.editor_texture, &self.cfg.scenes[self.edit_index()])
-        } else {
-            (&self.overlay_texture, self.cfg.program())
-        };
-        if let (Some(t), true) = (tex, scene.has_layer()) {
+        let tex = if editing && self.editing_other() { &self.editor_texture } else { &self.overlay_texture };
+        if let Some(t) = tex {
             egui::Image::new((t.id(), pic.size())).paint_at(ui, pic);
         }
     }
@@ -2152,10 +2159,10 @@ impl ConsoleCastApp {
     }
 
     /// The framed webcam over a 16:9 picture, where viewers will see it.
-    fn paint_camera(&self, ui: &egui::Ui, pic: Rect) {
+    fn paint_camera(&self, ui: &egui::Ui, pic: Rect, shown: f32) {
         let (Some(t), true) = (&self.cam_texture, self.cfg.camera.enabled) else { return };
         let r = self.camera_rect(pic);
-        egui::Image::new((t.id(), r.size())).paint_at(ui, r);
+        egui::Image::new((t.id(), r.size())).tint(Color32::WHITE.gamma_multiply(shown)).paint_at(ui, r);
     }
 
     /// Where the framed webcam sits on a 16:9 picture on screen.
@@ -4339,6 +4346,31 @@ fn fx_slider(ui: &mut egui::Ui, label: &str, value: &str, v: &mut f32, range: st
 }
 
 /// A labelled switch on one row; true when flipped.
+/// Picks a scene change and how long it takes.
+fn transition_row(ui: &mut egui::Ui, t: &mut Transition, w: f32) -> bool {
+    use crate::transition::TransitionKind;
+    let mut changed = false;
+    ui.scope(|ui| {
+        ui.set_width(w);
+        let cur = TransitionKind::ALL.iter().position(|k| *k == t.kind).unwrap_or(0);
+        if let Some(i) = segmented(ui, &TransitionKind::ALL.map(TransitionKind::label), cur, true) {
+            t.kind = TransitionKind::ALL[i];
+            changed = true;
+        }
+        if t.kind != TransitionKind::Cut {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Takes").size(12.0).color(LABEL));
+                let mut s = t.ms as f32 / 1000.0;
+                if ui.add(egui::Slider::new(&mut s, 0.1..=2.0).suffix(" s").step_by(0.05)).changed() {
+                    t.ms = (s * 1000.0).round() as u32;
+                    changed = true;
+                }
+            });
+        }
+    });
+    changed
+}
+
 fn switch_row(ui: &mut egui::Ui, text: &str, on: &mut bool, enabled: bool) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -4516,7 +4548,7 @@ impl ConsoleCastApp {
         self.paint_overlays(ui, pic, edit_overlays);
         // The Camera & mic screen always shows the camera, to place it.
         if !edit_overlays || self.shown_scene(true).camera {
-            self.paint_camera(ui, pic);
+            self.paint_camera(ui, pic, 1.0);
         }
         if edit_overlays {
             self.edit_overlays_on(ui, &resp, pic);
@@ -5274,6 +5306,20 @@ impl ConsoleCastApp {
             dirty = true;
         }
         ui.label(RichText::new("Pick a scene, get it ready, then switch to it. The stream keeps the current scene until you do.").size(12.0).color(DIM));
+        ui.add_space(8.0);
+        field_label(ui, "Scenes change with");
+        dirty |= transition_row(ui, &mut self.cfg.transition, w);
+        let mut own = self.cfg.scenes[ei].transition.is_some();
+        if switch_row(ui, "This scene comes in its own way", &mut own, true) {
+            self.cfg.scenes[ei].transition = own.then(|| self.cfg.transition.clone());
+            dirty = true;
+        }
+        if let Some(t) = &mut self.cfg.scenes[ei].transition {
+            dirty |= transition_row(ui, t, w);
+        }
+        if (self.live || self.recording.is_some() || self.replay.is_some()) && self.cfg.has_transition() != self.smooth_out {
+            ui.label(RichText::new("Fully smooth from the next stream or recording you start.").size(12.0).color(WARN));
+        }
         ui.add_space(8.0);
 
         let sc = &mut self.cfg.scenes[ei];

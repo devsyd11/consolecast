@@ -7,6 +7,7 @@ use crate::capture::{self, Camera, CamFrame, Devices, Mic, MicBus, MixSettings};
 use crate::config::{AudioSource, CameraSettings, MicSettings};
 use crate::frames::{self, Art};
 use crate::streamer::{CamOverlay, Sprite, SpriteSlot};
+use crate::transition::Glide;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,8 +29,8 @@ pub struct Studio {
     /// The webcam the compositor reads from.
     cam_src: Shared<Option<Shared<capture::CamFrame>>>,
     voice_glow: Arc<AtomicBool>,
-    /// The scene on the stream has no camera: streams get a see-through picture.
-    pub cam_hidden: Arc<AtomicBool>,
+    /// 1 while the scene on the stream has the camera, 0 while it doesn't.
+    pub cam_shown: Arc<Glide>,
     /// Green screen and colour effects, applied by the compositor.
     fx: Shared<Fx>,
     /// Why the LUT couldn't be used.
@@ -66,7 +67,7 @@ impl Studio {
             building: Arc::new(AtomicBool::new(false)),
             cam_src: Arc::new(Mutex::new(None)),
             voice_glow: Arc::new(AtomicBool::new(true)),
-            cam_hidden: Arc::new(AtomicBool::new(false)),
+            cam_shown: Arc::new(Glide::new(1.0)),
             fx: Arc::new(Mutex::new(Fx::default())),
             fx_error: None,
             compositor: None,
@@ -146,7 +147,7 @@ impl Studio {
             size: frames::canvas_size(cam.size),
             rect: cam.rect(frames::canvas_size(cam.size)),
             sprite: self.sprite.clone(),
-            hidden: Some(self.cam_hidden.clone()),
+            shown: Some(self.cam_shown.clone()),
         })
     }
 

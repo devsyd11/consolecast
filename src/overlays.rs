@@ -2,12 +2,14 @@
 //! here onto one see-through 1920×1080 layer, which the preview shows and
 //! every live stream and recording lays over the game (so viewers see
 //! exactly what the preview shows). The layer is redrawn when an overlay
-//! changes and once a second for clocks; streams take it twice a second.
+//! changes and once a second for clocks; streams take it twice a
+//! second, or more often when something in it moves.
 
 use crate::config::{Cover, OverlayItem, OverlayKind, Scene};
 use crate::browser::Frames;
 use crate::chat::{ChatEvent, EventKind, Feed};
 use crate::streamer::{Layer, Sprite, SpriteSlot};
+use crate::transition::{Transition, TransitionKind, blend};
 use eframe::egui;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -22,6 +24,8 @@ use std::time::{Duration, Instant};
 pub const CANVAS: (u32, u32) = (1920, 1080);
 /// How often streams take the layer (it changes rarely; a clock once a second).
 pub const LAYER_FPS: u32 = 2;
+/// …and while scenes change smoothly or a video plays.
+pub const SMOOTH_FPS: u32 = 30;
 
 /// Where a visible overlay was drawn: id and (x, y, w, h) on the canvas.
 pub type Boxes = Arc<Mutex<Vec<(u64, [f32; 4])>>>;
@@ -55,6 +59,8 @@ struct Wanted {
     hidden: bool,
     back: Backdrop,
     ffmpeg: Option<PathBuf>,
+    /// How this scene came in.
+    trans: Transition,
 }
 
 pub struct Overlays {
@@ -64,6 +70,7 @@ pub struct Overlays {
     version: Arc<AtomicU64>,
     last: Option<(Vec<OverlayItem>, bool, Backdrop)>,
     scene: u64,
+    trans: Transition,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -72,7 +79,7 @@ impl Overlays {
     pub fn start(ctx: egui::Context, pages: Frames, chat: Arc<Feed>) -> Overlays {
         let sprite: SpriteSlot = Arc::new(Mutex::new(Sprite::default()));
         let boxes: Boxes = Arc::new(Mutex::new(Vec::new()));
-        let wanted = Arc::new(Mutex::new(Wanted { scene: 0, items: Vec::new(), hidden: false, back: Backdrop::None, ffmpeg: None }));
+        let wanted = Arc::new(Mutex::new(Wanted { scene: 0, items: Vec::new(), hidden: false, back: Backdrop::None, ffmpeg: None, trans: Transition::default() }));
         let version = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -82,11 +89,17 @@ impl Overlays {
                 let mut drawn_gen = u64::MAX;
                 let mut drawn_clock = String::new();
                 let mut drawn_pages = u64::MAX;
+                // The scene as drawn, and the change to it still going on:
+                // the picture it started from, since when, and how.
+                let mut drawn_scene = 0;
+                let mut cur = Arc::new(Vec::new());
+                let mut change: Option<(Arc<Vec<u8>>, Instant, Transition)> = None;
                 while !stop.load(Ordering::Relaxed) {
+                    let began = Instant::now();
                     let g = version.load(Ordering::Relaxed);
-                    let (scene, items, hidden, back, ffmpeg) = {
+                    let (scene, items, hidden, back, ffmpeg, trans) = {
                         let w = wanted.lock().unwrap();
-                        (w.scene, w.items.clone(), w.hidden, w.back.clone(), w.ffmpeg.clone())
+                        (w.scene, w.items.clone(), w.hidden, w.back.clone(), w.ffmpeg.clone(), w.trans.clone())
                     };
                     let clock = if items.iter().any(|i| i.visible && i.kind == OverlayKind::Clock) { clock_key() } else { String::new() };
                     let shows = |k: OverlayKind| !hidden && items.iter().any(|i| i.visible && i.kind == k);
@@ -106,30 +119,54 @@ impl Overlays {
                             page_v = page_v.wrapping_add(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) << 40);
                         }
                     }
-                    if g != drawn_gen || clock != drawn_clock || page_v != drawn_pages {
+                    let redraw = g != drawn_gen || clock != drawn_clock || page_v != drawn_pages;
+                    if redraw {
                         drawn_gen = g;
                         drawn_clock = clock;
                         drawn_pages = page_v;
                         let page = |id: u64| pages.get((scene, id));
                         let (rgba, b) = render(&items, hidden, &back, ffmpeg.as_deref(), &mut cache, &page, &chat);
                         *boxes.lock().unwrap() = b;
+                        cur = Arc::new(rgba);
+                        if scene != drawn_scene {
+                            // Starts from what viewers see now, even half way
+                            // through another change.
+                            let from = sprite.lock().unwrap().rgba.clone();
+                            change = (drawn_scene != 0 && trans.kind != TransitionKind::Cut && from.len() == cur.len())
+                                .then(|| (from, Instant::now(), trans));
+                            drawn_scene = scene;
+                        }
+                    }
+                    if redraw || change.is_some() {
+                        let mut pic = cur.clone();
+                        if let Some((from, since, how)) = &change {
+                            let t = since.elapsed().as_secs_f32() / how.time().as_secs_f32();
+                            if t < 1.0 {
+                                pic = Arc::new(blend(from, &cur, CANVAS.0 as usize, how.kind, t));
+                            } else {
+                                change = None;
+                            }
+                        }
                         let mut s = sprite.lock().unwrap();
-                        *s = Sprite { seq: s.seq + 1, w: CANVAS.0, h: CANVAS.1, rgba: Arc::new(rgba) };
+                        *s = Sprite { seq: s.seq + 1, w: CANVAS.0, h: CANVAS.1, rgba: pic };
                         drop(s);
                         ctx.request_repaint();
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    let pause = if change.is_some() { Duration::from_millis(33).saturating_sub(began.elapsed()) } else { Duration::from_millis(20) };
+                    std::thread::sleep(pause);
                 }
             })
         };
-        Overlays { sprite, boxes, wanted, version, last: None, scene: 0, stop, thread: Some(thread) }
+        Overlays { sprite, boxes, wanted, version, last: None, scene: 0, trans: Transition::default(), stop, thread: Some(thread) }
     }
 
     /// Follows the settings (cheap when nothing changed).
     /// Draws a scene: its cover, then its overlays (unless `hidden`).
-    pub fn show(&mut self, scene: &Scene, hidden: bool, ffmpeg: Option<&Path>) {
+    /// A different scene than last time comes in with `trans`.
+    pub fn show(&mut self, scene: &Scene, hidden: bool, ffmpeg: Option<&Path>, trans: &Transition) {
         if self.scene != scene.id {
             self.scene = scene.id;
+            self.trans = trans.clone();
             self.last = None;
         }
         self.set(&scene.overlays, hidden, &Backdrop::of(scene), ffmpeg);
@@ -140,16 +177,14 @@ impl Overlays {
             return;
         }
         self.last = Some((items.to_vec(), hidden, back.clone()));
-        *self.wanted.lock().unwrap() = Wanted { scene: self.scene, items: items.to_vec(), hidden, back: back.clone(), ffmpeg: ffmpeg.map(Path::to_path_buf) };
+        *self.wanted.lock().unwrap() = Wanted { scene: self.scene, items: items.to_vec(), hidden, back: back.clone(), ffmpeg: ffmpeg.map(Path::to_path_buf), trans: self.trans.clone() };
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The layer for a stream or recording.
-    /// `pages`: some scene has a web page, which moves, so the layer is
-    /// taken as often as pages are pictured.
-    pub fn layer(&self, pages: bool) -> Layer {
-        let fps = if pages { crate::browser::PAGE_FPS } else { LAYER_FPS };
-        Layer { size: CANVAS, fps, rect: None, sprite: self.sprite.clone(), hidden: None }
+    /// `fps`: how often it's taken (see `ConsoleCastApp::gfx_layer`).
+    pub fn layer(&self, fps: u32) -> Layer {
+        Layer { size: CANVAS, fps, rect: None, sprite: self.sprite.clone(), shown: None }
     }
 }
 
@@ -683,6 +718,37 @@ fn clock_key() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fade between two covers passes through in-between pictures, about
+    /// 30 a second, and ends exactly on the new scene.
+    #[test]
+    fn scene_changes_fade() {
+        use crate::transition::{Transition, TransitionKind};
+        let mut o = Overlays::start(egui::Context::default(), crate::browser::Pool::default().frames(), Arc::new(Feed::default()));
+        let sc = |id, c| Scene { id, cover: Cover::Color, cover_color: c, ..Default::default() };
+        let fade = Transition { kind: TransitionKind::Fade, ms: 500 };
+        let red = |o: &Overlays| o.sprite.lock().unwrap().rgba.first().copied();
+        o.show(&sc(1, [200, 0, 0]), false, None, &fade);
+        let t0 = Instant::now();
+        while red(&o) != Some(200) {
+            assert!(t0.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let seq = o.sprite.lock().unwrap().seq;
+        assert_eq!(seq, 1, "the first scene just appears");
+        o.show(&sc(2, [0, 0, 200]), false, None, &fade);
+        let (t0, mut seen) = (Instant::now(), Vec::new());
+        while red(&o) != Some(0) {
+            assert!(t0.elapsed() < Duration::from_secs(3));
+            seen.push(red(&o).unwrap());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        seen.dedup();
+        eprintln!("{} pictures in {:?}: {seen:?}", o.sprite.lock().unwrap().seq - seq, t0.elapsed());
+        assert!(seen.windows(2).all(|w| w[0] > w[1]) && seen.len() >= 5, "{seen:?}");
+        assert!(t0.elapsed() > Duration::from_millis(450));
+        assert_eq!(&o.sprite.lock().unwrap().rgba[..4], [0, 0, 200, 255]);
+    }
 
     #[test]
     fn alerts_show_one_after_another() {

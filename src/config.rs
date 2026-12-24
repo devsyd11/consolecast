@@ -1,6 +1,7 @@
 //! Settings saved in ConsoleCast/config.json under the OS config folder:
 //! %APPDATA% on Windows, ~/Library/Application Support on macOS.
 
+use crate::transition::{Transition, TransitionKind};
 use crate::chiaki::Pairing;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -287,6 +288,8 @@ pub struct Config {
     /// Pick a scene to look at and change, then switch to it (the stream
     /// keeps showing the current one until then).
     pub studio_mode: bool,
+    /// How scenes change, unless the new scene has its own.
+    pub transition: Transition,
     /// All overlays hidden at once (the "Overlays on stream" switch).
     pub overlays_hidden: bool,
     /// More sounds mixed in (desktop audio through Stereo Mix, Discord…).
@@ -334,8 +337,8 @@ pub struct Profile {
     pub settings: serde_json::Value,
 }
 
-const PROFILE_KEYS: [&str; 13] = [
-    "chat", "quality", "source", "camera", "mic", "recording", "encoding", "scenes", "scene", "studio_mode", "overlays_hidden", "audio_sources", "hotkeys",
+const PROFILE_KEYS: [&str; 14] = [
+    "chat", "quality", "source", "camera", "mic", "recording", "encoding", "scenes", "scene", "studio_mode", "transition", "overlays_hidden", "audio_sources", "hotkeys",
 ];
 
 /// How video is encoded, for streams and recordings.
@@ -663,6 +666,8 @@ pub struct Scene {
     pub game_audio: bool,
     /// A key combination that switches to this scene, from any app.
     pub keys: String,
+    /// How this scene comes in; None = like the others.
+    pub transition: Option<Transition>,
 }
 
 impl Default for Scene {
@@ -677,7 +682,20 @@ impl Default for Scene {
             camera: true,
             game_audio: true,
             keys: String::new(),
+            transition: None,
         }
+    }
+}
+
+impl Config {
+    /// How the scene on the stream came in.
+    pub fn scene_transition(&self) -> &Transition {
+        self.program().transition.as_ref().unwrap_or(&self.transition)
+    }
+
+    /// Some scene change moves (streams then take the layer smoothly).
+    pub fn has_transition(&self) -> bool {
+        self.scenes.len() > 1 && self.scenes.iter().any(|s| s.transition.as_ref().unwrap_or(&self.transition).kind != TransitionKind::Cut)
     }
 }
 

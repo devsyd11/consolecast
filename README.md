@@ -160,6 +160,9 @@ delete your own. Each scene has:
 - What's behind them: the game, or a colour or picture that hides it.
 - Whether the camera shows and whether viewers hear the game.
 - An optional hotkey that switches to it from any app.
+- How it comes in: a cut, fade, slide or wipe, and how long that takes. Set one
+  for all scenes, or give a scene its own. The camera and the game's sound fade
+  along with it.
 
 Switch scenes with the buttons under the Stream screen's preview, on the
 Scenes screen, or with their hotkeys. In **Studio mode** you can pick a
@@ -292,6 +295,7 @@ right-click it and choose **Open** the first time.
 | `src/studio.rs` | Keeps the webcam, mic and frame in step with the settings |
 | `src/source.rs` | Capture card and screen capture: H.264 frames and sound handed on like the console's |
 | `src/browser.rs` | Web page overlays: a hidden headless Edge/Chrome, pictured through its DevTools protocol |
+| `src/transition.rs` | Scene changes: blending two scenes, and values that glide |
 | `src/chat.rs` | Twitch chat, read anonymously over IRC: messages, removals, and subs, gifts, raids and bits |
 | `src/camfx.rs` | Green screen, colour correction and .cube LUT looks for the webcam picture |
 | `src/overlays.rs` | Draws a scene (its cover, then its text, clock and picture overlays) into one layer for the preview and every output |

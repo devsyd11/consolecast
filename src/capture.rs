@@ -5,6 +5,7 @@
 //! camera window; the microphone as 48 kHz stereo PCM, which is mixed into
 //! the console's game audio (`MicBus::mix`) before it goes to each platform.
 
+use crate::transition::Glide;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -296,6 +297,10 @@ pub struct MicBus {
     pub muted: AtomicBool,
     settings: Mutex<MixSettings>,
     duck_gain: Mutex<f32>,
+    /// The game's volume in the scene on the stream (1, or 0 in a scene
+    /// that mutes it), and where the last mix left it.
+    pub scene_gain: Glide,
+    scene_was: Mutex<f32>,
     /// Peak level since the UI last looked (f32 bits, 0..1).
     peak: AtomicU32,
     /// Smoothed level for the talking glow (f32 bits, 0..1).
@@ -322,6 +327,8 @@ impl Default for MicBus {
                 delay_ms: 120,
             }),
             duck_gain: Mutex::new(1.0),
+            scene_gain: Glide::new(1.0),
+            scene_was: Mutex::new(1.0),
             peak: AtomicU32::new(0),
             level: AtomicU32::new(0),
             warned_format: AtomicBool::new(false),
@@ -381,7 +388,10 @@ impl MicBus {
         let active = self.active.load(Ordering::Relaxed);
         let aux: Vec<Arc<MicBus>> =
             self.aux.lock().unwrap().iter().filter(|a| a.active.load(Ordering::Relaxed)).cloned().collect();
-        if !active && aux.is_empty() && (s.game_volume - 1.0).abs() < 0.001 {
+        // The scene's volume glides across the chunk, so it never clicks.
+        let scene = self.scene_gain.now();
+        let was = std::mem::replace(&mut *self.scene_was.lock().unwrap(), scene);
+        if !active && aux.is_empty() && (s.game_volume - 1.0).abs() < 0.001 && was == 1.0 && scene == 1.0 {
             return None;
         }
         let fits = fmt == (2, RATE as u32);
@@ -420,7 +430,8 @@ impl MicBus {
             .enumerate()
             .map(|(i, g)| {
                 let m = mic.get(i).copied().unwrap_or(0) as f32 * mv;
-                (*g as f32 * gg + m).clamp(-32768.0, 32767.0) as i16
+                let sg = was + (scene - was) * (i as f32 / n as f32);
+                (*g as f32 * gg * sg + m).clamp(-32768.0, 32767.0) as i16
             })
             .collect();
         if fits {
