@@ -1,0 +1,148 @@
+# Builds the installers.
+#
+# Push a tag like v0.1.0 (the version in Cargo.toml) and the installers go into
+# a draft release, which only people with write access to the project see until
+# it's published by hand. "Run workflow" on the Actions page builds them without
+# a release: they're attached to the run.
+name: Installers
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CHIAKI: 43728af2e639fecb8a7af1cd68c29820a40de973
+  VCPKG: 1b8684647ee9b939927db3af292056024fdf68f9
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" <(tr -d '\r' < Cargo.toml)
+      - id: deps
+        uses: actions/cache@v6
+        with:
+          path: third_party
+          key: windows-${{ env.CHIAKI }}-${{ env.VCPKG }}-${{ hashFiles('scripts/build-deps.ps1') }}
+      - name: Build chiaki-ng
+        if: steps.deps.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.longpaths true
+          foreach ($r in @(@('chiaki-ng', 'https://github.com/streetpea/chiaki-ng.git', $env:CHIAKI), @('vcpkg', 'https://github.com/microsoft/vcpkg.git', $env:VCPKG))) {
+            git init -q "third_party/$($r[0])"
+            git -C "third_party/$($r[0])" remote add origin $r[1]
+            git -C "third_party/$($r[0])" fetch -q --depth 1 origin $r[2]
+            git -C "third_party/$($r[0])" checkout -q FETCH_HEAD
+          }
+          git -C third_party/chiaki-ng submodule update --init --recursive --depth 1
+          python -m pip install protobuf setuptools
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-deps.ps1
+          Remove-Item -Recurse -Force third_party\vcpkg\buildtrees, third_party\vcpkg\downloads, third_party\vcpkg\packages -ErrorAction SilentlyContinue
+      - name: Build ConsoleCast
+        run: cargo build --release --locked
+      - name: Get ffmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.zip -OutFile ffmpeg.zip
+          if ((Get-FileHash ffmpeg.zip).Hash -ne 'e2aaeaa0fdbc397d4794828086424d4aaa2102cef1fb6874f6ffd29c0b88b673') { throw 'ffmpeg.zip is not the expected file' }
+          Expand-Archive ffmpeg.zip target\ffmpeg
+      - name: Make the installer
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Ffmpeg (Get-ChildItem target\ffmpeg -Recurse -Filter ffmpeg.exe).FullName
+      - name: Install it, check it, uninstall it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:LOCALAPPDATA\Programs\ConsoleCast"
+          $p = Start-Process (Get-Item target\release\ConsoleCast-*-Setup.exe).FullName /S -PassThru -Wait
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$dir\consolecast.exe")) { throw 'installing failed' }
+          & "$dir\ffmpeg.exe" -hide_banner -version
+          if ($LASTEXITCODE -ne 0) { throw 'ffmpeg does not run' }
+          Start-Process "$dir\uninstall.exe" /S -Wait
+          Start-Sleep 5
+          if (Test-Path $dir) { throw 'uninstalling left files behind' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: target/release/ConsoleCast-*-Setup.exe
+          if-no-files-found: error
+
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, name: mac-apple-silicon }
+          - { runner: macos-15-intel, name: mac-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      # Homebrew's libraries are built for the macOS they're installed on.
+      MIN_MACOS: '15.0'
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build chiaki-ng
+        run: |
+          git init -q third_party/chiaki-ng
+          git -C third_party/chiaki-ng remote add origin https://github.com/streetpea/chiaki-ng.git
+          git -C third_party/chiaki-ng fetch -q --depth 1 origin "$CHIAKI"
+          git -C third_party/chiaki-ng checkout -q FETCH_HEAD
+          git -C third_party/chiaki-ng submodule update --init --recursive --depth 1
+          bash scripts/build-deps.sh
+      - name: Build ffmpeg
+        run: bash scripts/build-ffmpeg-macos.sh
+      - name: Build ConsoleCast
+        run: cargo build --release --locked
+      - name: Make the disk image
+        run: bash scripts/bundle-macos.sh --dmg
+      - name: Check that it opens
+        run: |
+          bin=target/release/ConsoleCast.app/Contents/MacOS/ConsoleCast
+          if otool -L "$bin" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/)'; then
+            echo 'ConsoleCast needs libraries that other Macs do not have (above)'
+            exit 1
+          fi
+          "$bin" & pid=$!
+          sleep 10
+          kill $pid
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: target/release/ConsoleCast-*.dmg
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Make a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd files && sha256sum -- * > ../SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" files/* SHA256SUMS.txt --draft --verify-tag \
+            --title "ConsoleCast ${GITHUB_REF_NAME#v}" --notes-file installer/RELEASE-NOTES.md

@@ -83,17 +83,18 @@ flowchart LR
 
 ### 1. Get ConsoleCast
 
-Ready-made downloads will be published under
-[Releases](https://github.com/devsyd11/consolecast/releases). Until then,
-[build it from source](#building-from-source).
+Download the installer for your computer from
+[Releases](https://github.com/devsyd11/consolecast/releases). FFmpeg is
+included, so there's nothing else to install.
 
-You also need **ffmpeg**:
+- **Windows 10 or 11:** run the file ending in `Setup.exe`. If you see "Windows
+  protected your PC", click **More info**, then **Run anyway**.
+- **Mac, macOS 15 or later:** open the `.dmg` for your chip (Apple silicon or
+  Intel) and drag ConsoleCast to Applications. The first time, macOS blocks it:
+  go to **System Settings → Privacy & Security** and click **Open Anyway**.
 
-- **Windows:** any recent build with `h264_nvenc` (or AMD AMF / Intel QSV),
-  such as the "essentials" build from
-  [gyan.dev](https://www.gyan.dev/ffmpeg/builds/). Put `ffmpeg.exe` next to
-  `consolecast.exe` or on your PATH.
-- **macOS:** `brew install ffmpeg`.
+You see these warnings because the installers aren't signed with a paid
+certificate yet. You can also [build it from source](#building-from-source).
 
 ### 2. Link your console (once)
 
@@ -396,8 +397,12 @@ Then build:
 cargo build --release
 ```
 
-The build makes `target\release\consolecast.exe`. Put `ffmpeg.exe` next to it
-when you share the app.
+The build makes `target\release\consolecast.exe`. To make the installer, with
+[NSIS](https://nsis.sourceforge.io) installed:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Ffmpeg C:\path\to\ffmpeg.exe
+```
 
 </details>
 
@@ -429,9 +434,17 @@ cargo build --release && scripts/bundle-macos.sh
 This makes `target/release/ConsoleCast.app`. Its libraries are linked in, so
 it runs on Macs without Homebrew, but it still needs ffmpeg
 (`brew install ffmpeg`), which it finds in Homebrew's folder even when opened
-from Finder. The app is signed only for the Mac that built it. To share it,
-sign it with a Developer ID and notarize it, or have people right-click it and
-choose **Open** the first time.
+from Finder.
+
+To make a `.dmg` to share, with ffmpeg included:
+
+```bash
+scripts/build-ffmpeg-macos.sh && scripts/bundle-macos.sh --dmg
+```
+
+The app is signed only for the Mac that built it. Unless you sign it with a
+Developer ID and notarize it, people have to allow it once in **System Settings
+→ Privacy & Security**.
 
 </details>
 
@@ -470,6 +483,7 @@ choose **Open** the first time.
 | `scripts/build-deps.ps1` | Windows: builds libchiaki and its C dependencies |
 | `scripts/build-deps.sh` | macOS: installs the dependencies and builds libchiaki |
 | `scripts/bundle-macos.sh` | macOS: wraps the build in `ConsoleCast.app` |
+| `installer/`, `.github/workflows/release.yml` | The installers, built on GitHub when a version tag like `v0.1.0` is pushed |
 
 </details>
 

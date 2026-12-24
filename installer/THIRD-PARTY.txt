@@ -1,0 +1,26 @@
+ConsoleCast is free software under the GNU Affero General Public License v3.0
+(see LICENSE). Its source code, and the scripts that build these downloads, are
+at https://github.com/devsyd11/consolecast
+
+It includes:
+
+chiaki-ng (AGPL-3.0)       https://github.com/streetpea/chiaki-ng
+OpenSSL (Apache-2.0)       https://www.openssl.org
+curl (curl licence)        https://curl.se
+json-c (MIT)               https://github.com/json-c/json-c
+libevent (BSD-3-Clause)    https://libevent.org
+miniupnpc (BSD-3-Clause)   https://github.com/miniupnp/miniupnp
+Opus (BSD-3-Clause)        https://opus-codec.org
+egui (MIT or Apache-2.0)   https://github.com/emilk/egui
+wry (MIT or Apache-2.0)    https://github.com/tauri-apps/wry
+The other Rust libraries and their versions are listed in Cargo.lock.
+
+FFmpeg comes with ConsoleCast as a separate program.
+  Windows: the unmodified 8.0.1 "essentials" build from https://www.gyan.dev/ffmpeg/builds/
+           (GPL-3.0). Source: https://github.com/FFmpeg/FFmpeg/releases/tag/n8.0.1
+  macOS:   built from the unmodified source at https://ffmpeg.org/releases/ by
+           scripts/build-ffmpeg-macos.sh, with x264 (https://code.videolan.org/videolan/x264),
+           LAME (https://lame.sourceforge.io) and Opus (GPL-2.0 or later).
+
+The Microsoft Visual C++ runtime files (Windows) are Microsoft's, included as
+their licence for redistributable files allows.
