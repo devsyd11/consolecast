@@ -1,7 +1,7 @@
 //! The window: pairing wizard, "ready to go live" screen and the live screen.
 //! Visual design follows the "Modern redesign" row of the mockup canvas.
 
-use crate::capture::{self, MicBus};
+use crate::capture::{self, MicBus, Stems};
 use crate::chiaki::{self, LogLevel, Pairing, Session, SessionEvent, SessionSink, VideoProfile};
 use crate::config::{self, AudioSource, CamSize, Config, Corner, FrameStyle, HotkeyAction, OverlayItem, OverlayKind, Platform, Quality, RecFormat, RecQuality, RecordingSettings, ACCENTS};
 use crate::hotkeys::{self, Hotkeys};
@@ -139,6 +139,8 @@ struct FileOut {
     path: PathBuf,
     since: Instant,
     kbps: u32,
+    /// Keeps the sounds on separate tracks.
+    tracks: bool,
     stats: Arc<Mutex<Stats>>,
 }
 
@@ -451,10 +453,11 @@ impl SessionSink for Hub {
             return;
         }
         let fmt = *self.audio_fmt.lock().unwrap();
-        let mixed = self.mic.mix(pcm, fmt);
+        let mut stems = outputs.iter().any(|o| o.pipe.keeps_tracks()).then(Stems::default);
+        let mixed = self.mic.mix(pcm, fmt, stems.as_mut());
         let pcm = mixed.as_deref().unwrap_or(pcm);
         for o in outputs.iter() {
-            o.pipe.send_audio(pcm);
+            o.pipe.send_audio(pcm, stems.as_ref());
         }
     }
 
@@ -947,7 +950,7 @@ impl ConsoleCastApp {
     /// Encoding for a stream (H.264, which every platform takes).
     fn video_opts(&self) -> streamer::VideoOpts {
         let e = self.cfg.encoding;
-        streamer::VideoOpts { codec: config::Codec::H264, speed: e.speed, gop_secs: e.keyframe_secs }
+        streamer::VideoOpts { codec: config::Codec::H264, speed: e.speed, gop_secs: e.keyframe_secs, tracks: false }
     }
 
     /// Recordings are made from the console's picture, through the encoder.
@@ -998,6 +1001,7 @@ impl ConsoleCastApp {
         } else {
             opts.codec = self.cfg.encoding.rec_codec;
         }
+        opts.tracks = rec.tracks;
         self.smooth_out = self.cfg.is_smooth();
         let mode = Mode::Live { url, kbps, cam, gfx: self.gfx_layer(), container, opts };
         let pipe = Pipeline::start(&ffmpeg, &mode, self.cfg.quality, encoder, audio, self.preview.clone(), stats.clone(), log)
@@ -1005,8 +1009,8 @@ impl ConsoleCastApp {
         if let Some(card) = self.slate_now(&ffmpeg) {
             pipe.set_slate(card);
         }
+        let f = FileOut { path, since: Instant::now(), kbps, tracks: pipe.keeps_tracks(), stats };
         self.hub.outputs.lock().unwrap().push(Output { kind, name, pipe });
-        let f = FileOut { path, since: Instant::now(), kbps, stats };
         if kind == OutKind::Replay {
             self.replay = Some(f);
         } else {
@@ -1074,11 +1078,12 @@ impl ConsoleCastApp {
             return;
         }
         let dir = f.path.clone();
+        let tracks = f.tracks;
         let secs = self.cfg.recording.replay_secs;
         let out_dir = self.cfg.recording.folder();
         self.replay_task = Some(spawn_task(&self.hub.ctx, move || {
             let out = replay::new_file(&out_dir, "Replay", "mp4");
-            replay::save(&ffmpeg, &dir, secs, &out)?;
+            replay::save(&ffmpeg, &dir, secs, &out, tracks)?;
             Ok(out)
         }));
     }
@@ -6403,6 +6408,9 @@ impl ConsoleCastApp {
             .size(12.0)
             .color(DIM),
         );
+        ui.add_space(6.0);
+        dirty |= switch_row(ui, "Separate sound tracks", &mut self.cfg.recording.tracks, true);
+        ui.label(RichText::new("For editing: track 1 has everything, then the game, your voice, and other sounds each on their own. Replays get them too. Players play track 1; streams aren't changed.").size(12.0).color(DIM));
         if self.recording.is_some() {
             ui.label(RichText::new("Changes apply to the next recording.").size(12.0).color(WARN));
         }

@@ -413,11 +413,13 @@ pub struct RecordingSettings {
     pub replay_secs: u32,
     /// Start the replay buffer whenever a console connects.
     pub replay_auto: bool,
+    /// The game, voice and other sounds also on tracks of their own.
+    pub tracks: bool,
 }
 
 impl Default for RecordingSettings {
     fn default() -> Self {
-        RecordingSettings { folder: String::new(), format: RecFormat::Mp4, quality: RecQuality::High, replay_secs: 30, replay_auto: false }
+        RecordingSettings { folder: String::new(), format: RecFormat::Mp4, quality: RecQuality::High, replay_secs: 30, replay_auto: false, tracks: false }
     }
 }
 

@@ -61,7 +61,8 @@ pub fn new_file(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
 }
 
 /// Joins the newest pieces covering the last `secs` into `out` (MP4).
-pub fn save(ffmpeg: &Path, dir: &Path, secs: u32, out: &Path) -> Result<()> {
+/// `tracks`: they hold separate sound tracks.
+pub fn save(ffmpeg: &Path, dir: &Path, secs: u32, out: &Path, tracks: bool) -> Result<()> {
     let mut list: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -91,6 +92,7 @@ pub fn save(ffmpeg: &Path, dir: &Path, secs: u32, out: &Path) -> Result<()> {
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
         .arg(&txt)
         .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+        .args(if tracks { crate::streamer::track_names() } else { Vec::new() })
         .arg(out)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

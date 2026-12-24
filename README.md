@@ -197,6 +197,10 @@ connected:
 - **Replay** keeps the last 15 s to 2 min; **Save replay** writes them to a
   file. It can turn on by itself whenever a console connects.
 
+- **Separate sound tracks** (under Settings → Recording) puts the game, your
+  voice and other sounds on tracks of their own after the full mix, for
+  editing. Recordings and saved replays get them; streams don't change.
+
 **Profiles.** Under **Settings**, save the whole setup (scenes, camera, mic,
 sounds, quality, video source, recording, encoding, hotkeys and which
 platforms are on) as a profile, one per game or per set of platforms, and

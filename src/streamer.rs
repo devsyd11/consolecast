@@ -13,6 +13,7 @@
 //! its sample count, kept in step with `t0` by filling gaps with silence. Both
 //! inputs therefore share one timeline that starts at zero (-copyts keeps it).
 
+use crate::capture::Stems;
 use crate::transition::Glide;
 use crate::config::{Codec, EncSpeed, Quality};
 use crate::flv;
@@ -423,12 +424,28 @@ pub struct VideoOpts {
     pub speed: EncSpeed,
     /// Seconds between keyframes.
     pub gop_secs: u32,
+    /// Four sound tracks (see `TRACKS`) instead of only the mix.
+    pub tracks: bool,
+}
+
+/// The sound tracks of a recording that keeps them apart.
+pub const TRACKS: [&str; 4] = ["Everything", "Game", "Voice", "Other sounds"];
+
+/// ffmpeg arguments naming them.
+pub fn track_names() -> Vec<String> {
+    let mut v = Vec::new();
+    for (i, t) in TRACKS.iter().enumerate() {
+        // (MP4 only keeps the handler's name.)
+        v.extend([format!("-metadata:s:a:{i}"), format!("title={t}"), format!("-metadata:s:a:{i}"), format!("handler_name={t}")]);
+        v.extend([format!("-disposition:a:{i}"), if i == 0 { "default" } else { "0" }.to_string()]);
+    }
+    v
 }
 
 impl Default for VideoOpts {
     fn default() -> Self {
         // Facebook wants a keyframe every 2 s.
-        VideoOpts { codec: Codec::H264, speed: EncSpeed::Balanced, gop_secs: 2 }
+        VideoOpts { codec: Codec::H264, speed: EncSpeed::Balanced, gop_secs: 2, tracks: false }
     }
 }
 
@@ -552,6 +569,8 @@ pub type LogFn = Arc<dyn Fn(String) + Send + Sync>;
 
 pub struct Pipeline {
     child: Child,
+    /// Takes the mix and its parts (see `VideoOpts::tracks`).
+    tracks: bool,
     /// Time zero of the stream's timestamps.
     t0: Instant,
     video_tx: Option<SyncSender<(u32, Vec<u8>)>>,
@@ -577,6 +596,9 @@ impl Pipeline {
         log: LogFn,
     ) -> Result<Pipeline> {
         let live = matches!(mode, Mode::Live { .. });
+        // Apart, the four tracks go in as one 8-channel sound.
+        let tracks = matches!(mode, Mode::Live { opts, .. } if opts.tracks) && audio_fmt == (2, 48_000);
+        let audio_fmt = if tracks { (8, audio_fmt.1) } else { audio_fmt };
         let stop = Arc::new(AtomicBool::new(false));
         // Time zero for both inputs' timestamps (see the module comment).
         let t0 = Instant::now();
@@ -604,7 +626,7 @@ impl Pipeline {
                 "-probesize".into(), "32".into(), "-analyzeduration".into(), "0".into(),
                 "-f".into(), "s16le".into(),
                 "-ar".into(), rate.to_string(),
-                "-ch_layout".into(), (if ch == 1 { "mono" } else { "stereo" }).into(),
+                "-ch_layout".into(), (match ch { 1 => "mono", 8 => "7.1", _ => "stereo" }).into(),
                 "-i".into(), format!("tcp://127.0.0.1:{port}"),
             ]);
             Some(l)
@@ -649,16 +671,25 @@ impl Pipeline {
             let (w, h) = quality.size();
             let fps = quality.fps();
             if layers.is_empty() {
-                args.extend(["-map", "0:v:0", "-map", "1:a:0"].map(String::from));
+                args.extend(["-map", "0:v:0"].map(String::from));
                 args.extend(["-vf".into(), format!("scale={w}:{h}:flags=bicubic,format=yuv420p")]);
             } else {
                 args.extend(["-filter_complex".into(), overlay_graph(&layers, w, h)]);
-                args.extend(["-map", "[v]", "-map", "1:a:0"].map(String::from));
+                args.extend(["-map", "[v]"].map(String::from));
             }
             args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), fps.to_string()]);
             args.extend(encoder.args(*kbps, fps, *opts));
-            args.extend(
-                ["-af".to_string(), "aresample=async=1000".to_string()]);
+            if tracks {
+                let mut g = "[1:a:0]aresample=async=1000,asplit=4[s0][s1][s2][s3]".to_string();
+                for i in 0..4 {
+                    g.push_str(&format!(";[s{i}]pan=stereo|c0=c{}|c1=c{}[t{i}]", i * 2, i * 2 + 1));
+                }
+                args.extend(["-filter_complex".into(), g]);
+                args.extend((0..4).flat_map(|i| ["-map".to_string(), format!("[t{i}]")]));
+                args.extend(track_names());
+            } else {
+                args.extend(["-map", "1:a:0", "-af", "aresample=async=1000"].map(String::from));
+            }
             args.extend(["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"].map(String::from));
             match container {
                 Container::Flv => {
@@ -789,6 +820,7 @@ impl Pipeline {
 
         Ok(Pipeline {
             child,
+            tracks,
             t0,
             video_tx: Some(video_tx),
             audio_tx,
@@ -834,14 +866,31 @@ impl Pipeline {
         }
     }
 
-    pub fn send_audio(&self, pcm: &[i16]) {
+    /// `stems`: its parts, for one that `keeps_tracks`.
+    pub fn send_audio(&self, pcm: &[i16], stems: Option<&Stems>) {
         if let Some(tx) = &self.audio_tx {
-            let mut bytes = Vec::with_capacity(pcm.len() * 2);
-            for s in pcm {
-                bytes.extend_from_slice(&s.to_le_bytes());
+            let mut bytes = Vec::with_capacity(pcm.len() * if self.tracks { 8 } else { 2 });
+            if self.tracks {
+                let none = Stems::default();
+                let st = stems.unwrap_or(&none);
+                for i in (0..pcm.len() & !1).step_by(2) {
+                    for part in [pcm, &st.game, &st.voice, &st.other] {
+                        for c in 0..2 {
+                            bytes.extend_from_slice(&part.get(i + c).copied().unwrap_or(0).to_le_bytes());
+                        }
+                    }
+                }
+            } else {
+                for s in pcm {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
             }
             let _ = tx.try_send((Instant::now(), bytes));
         }
+    }
+
+    pub fn keeps_tracks(&self) -> bool {
+        self.tracks
     }
 
     /// Gives a live pipeline the reconnect card to show during PS5 dropouts.
@@ -948,7 +997,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 while audio.get() * 10 < start.elapsed().as_millis() as u32 {
-                    p.send_audio(&silence);
+                    p.send_audio(&silence, None);
                     audio.set(audio.get() + 1);
                 }
                 p.send_video(au, None);
@@ -960,7 +1009,7 @@ mod tests {
         while start.elapsed() < Duration::from_secs(9) {
             std::thread::sleep(Duration::from_millis(10));
             while audio.get() * 10 < start.elapsed().as_millis() as u32 {
-                p.send_audio(&silence);
+                p.send_audio(&silence, None);
                 audio.set(audio.get() + 1);
             }
         }
@@ -1006,7 +1055,7 @@ mod tests {
         let mut n = 0;
         while stats.lock().unwrap().exited.is_none() && start.elapsed() < Duration::from_secs(20) {
             p.send_video(&aus[n % aus.len()], None);
-            p.send_audio(&silence);
+            p.send_audio(&silence, None);
             n += 1;
             std::thread::sleep(Duration::from_millis(16));
         }
@@ -1058,7 +1107,7 @@ mod tests {
         for (n, au) in frames.by_ref().take(60) {
             pace(n);
             prev.send_video(au, None);
-            prev.send_audio(&silence);
+            prev.send_audio(&silence, None);
         }
 
         let live_stats = Arc::new(Mutex::new(Stats::default()));
@@ -1069,7 +1118,7 @@ mod tests {
         for (n, au) in frames {
             pace(n);
             live.send_video(au, None);
-            live.send_audio(&silence);
+            live.send_audio(&silence, None);
             if let Some(e) = live_stats.lock().unwrap().exited.clone() {
                 panic!("live pipeline reported exit at frame {n}: {e:?}");
             }
@@ -1117,7 +1166,7 @@ mod tests {
             p.send_video(au, None);
             if n % 5 == 0 {
                 for _ in 0..8 {
-                    p.send_audio(&chunk);
+                    p.send_audio(&chunk, None);
                 }
             }
             if killed_at.is_none() && start.elapsed() > Duration::from_secs(3) {
@@ -1186,7 +1235,7 @@ mod tests {
             let paused = ms % 3_000 > 2_600;
             if ms > 2_000 && !paused && n % 5 == 0 {
                 while chunks_sent < chunks_due {
-                    p.send_audio(&chunk);
+                    p.send_audio(&chunk, None);
                     chunks_sent += 1;
                 }
             }
@@ -1255,7 +1304,7 @@ mod tests {
             }
             for p in [&a, &b] {
                 p.send_video(au, None);
-                p.send_audio(&silence);
+                p.send_audio(&silence, None);
             }
             if b_exit_at.is_none() && b_stats.lock().unwrap().exited.is_some() {
                 b_exit_at = Some(start.elapsed());
@@ -1340,7 +1389,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             while audio * 10 < start.elapsed().as_millis() as u32 {
-                p.send_audio(&silence);
+                p.send_audio(&silence, None);
                 audio += 1;
             }
             assert!(p.send_video(au, None), "fell behind at frame {n}");
@@ -1465,7 +1514,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             while audio_sent * 10 < start.elapsed().as_millis() as u32 {
-                p.send_audio(&silence);
+                p.send_audio(&silence, None);
                 audio_sent += 1;
             }
             assert!(p.send_video(au, None), "pipeline fell behind at frame {n}");
@@ -1516,7 +1565,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             while audio * 10 < start.elapsed().as_millis() as u32 {
-                p.send_audio(&silence);
+                p.send_audio(&silence, None);
                 audio += 1;
             }
             assert!(p.send_video(au, None), "fell behind at frame {n}");
@@ -1559,12 +1608,15 @@ mod tests {
             let p = Pipeline::start(&ffmpeg, &mode, Quality::P1080_60, encoder, (2, 48_000), Arc::new(Mutex::new(Preview::default())), stats.clone(), Arc::new(|l| eprintln!("{l}"))).unwrap();
             (p, stats)
         };
-        let (recorder, rec_stats) = start(Mode::Live { url: rec.to_string_lossy().into_owned(), kbps: 20_000, cam: None, gfx: Some(gfx), container: Container::Mp4, opts: VideoOpts::default() });
+        let (recorder, rec_stats) = start(Mode::Live { url: rec.to_string_lossy().into_owned(), kbps: 20_000, cam: None, gfx: Some(gfx), container: Container::Mp4, opts: VideoOpts { tracks: true, ..Default::default() } });
         let segs = Container::Segments { secs: crate::replay::PIECE_SECS, keep: crate::replay::pieces(4) };
-        let (buffer, buf_stats) = start(Mode::Live { url: crate::replay::pattern(&pieces), kbps: 20_000, cam: None, gfx: None, container: segs, opts: VideoOpts::default() });
+        let (buffer, buf_stats) = start(Mode::Live { url: crate::replay::pattern(&pieces), kbps: 20_000, cam: None, gfx: None, container: segs, opts: VideoOpts { tracks: true, ..Default::default() } });
         // Both fed alike, as the hub does.
         let start_t = Instant::now();
-        let silence = vec![0i16; 480 * 2];
+        // Each part is a tone of its own.
+        let tone = |k: u32, hz: f32| -> Vec<i16> {
+            (0..960).map(|i| ((((k * 480 + i / 2) as f32) * hz * std::f32::consts::TAU / 48_000.0).sin() * 4000.0) as i16).collect()
+        };
         let mut audio = 0u32;
         for (n, au) in aus.iter().enumerate() {
             let due = start_t + Duration::from_micros(n as u64 * 16_667);
@@ -1572,8 +1624,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             while audio * 10 < start_t.elapsed().as_millis() as u32 {
-                recorder.send_audio(&silence);
-                buffer.send_audio(&silence);
+                let st = Stems { game: tone(audio, 400.0), voice: tone(audio, 1000.0), other: tone(audio, 2500.0) };
+                let all: Vec<i16> = (0..960).map(|i| st.game[i] + st.voice[i] + st.other[i]).collect();
+                recorder.send_audio(&all, Some(&st));
+                buffer.send_audio(&all, Some(&st));
                 audio += 1;
             }
             assert!(recorder.send_video(au, None) && buffer.send_video(au, None), "fell behind at frame {n}");
@@ -1581,7 +1635,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         let saved = dir.join("replay.mp4");
         let _ = std::fs::remove_file(&saved);
-        crate::replay::save(&ffmpeg, &pieces, 4, &saved).unwrap();
+        crate::replay::save(&ffmpeg, &pieces, 4, &saved, true).unwrap();
         assert!(rec_stats.lock().unwrap().exited.is_none() && buf_stats.lock().unwrap().exited.is_none());
         drop(recorder);
         drop(buffer);
@@ -1605,6 +1659,30 @@ mod tests {
 
         let a = probe(&ffmpeg, &saved, &["-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0"]);
         assert_eq!(a, "aac");
+        // Every track holds its own part only, in both files.
+        for file in [&rec, &saved] {
+            let names = probe(&ffmpeg, file, &["-select_streams", "a", "-show_entries", "stream_tags=handler_name", "-of", "csv=p=0"]);
+            assert_eq!(names.lines().map(|l| l.trim().trim_matches('"')).collect::<Vec<_>>(), TRACKS);
+            let heard: Vec<Vec<bool>> = (0..4)
+                .map(|t| {
+                    let raw = command(&ffmpeg).args(["-v", "error", "-ss", "2", "-t", "1", "-i"]).arg(file)
+                        .args(["-map", &format!("0:a:{t}"), "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"]).output().unwrap().stdout;
+                    let pcm: Vec<f32> = raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32).collect();
+                    [400.0f32, 1000.0, 2500.0]
+                        .map(|hz| {
+                            let (mut re, mut im) = (0f64, 0f64);
+                            for (i, s) in pcm.iter().enumerate() {
+                                let a = i as f64 * hz as f64 * std::f64::consts::TAU / 48_000.0;
+                                re += *s as f64 * a.cos();
+                                im += *s as f64 * a.sin();
+                            }
+                            re.hypot(im) * 2.0 / pcm.len().max(1) as f64 > 1500.0
+                        })
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(heard, [[true, true, true], [true, false, false], [false, true, false], [false, false, true]], "{}", file.display());
+        }
         let rdur: f64 = probe(&ffmpeg, &saved, &["-show_entries", "format=duration", "-of", "csv=p=0"]).parse().unwrap_or(0.0);
         assert!((3.5..=9.0).contains(&rdur), "replay is {rdur} s long, wanted about 4-6 s");
         let _ = std::fs::remove_dir_all(&pieces);
@@ -1625,7 +1703,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for codec in &codecs {
             for speed in EncSpeed::ALL {
-                let opts = VideoOpts { codec: *codec, speed, gop_secs: 4 };
+                let opts = VideoOpts { codec: *codec, speed, gop_secs: 4, ..Default::default() };
                 let out = dir.join(format!("enc-{codec:?}-{speed:?}.mp4"));
                 let ok = command(&ffmpeg)
                     .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=1"])

@@ -289,6 +289,15 @@ pub struct MixSettings {
     pub delay_ms: u32,
 }
 
+/// The parts of a mix, each as loud as in it.
+#[derive(Default)]
+pub struct Stems {
+    pub game: Vec<i16>,
+    pub voice: Vec<i16>,
+    /// Other sounds, clips, music, videos and alerts.
+    pub other: Vec<i16>,
+}
+
 /// Microphone samples waiting to be mixed into the game audio.
 pub struct MicBus {
     /// Interleaved 48 kHz stereo.
@@ -387,7 +396,8 @@ impl MicBus {
     /// The game audio with the microphone mixed in (and the game volume
     /// applied). `fmt` is the console's (channels, rate); the microphone is
     /// only mixed into 48 kHz stereo, which is what consoles send.
-    pub fn mix(&self, game: &[i16], fmt: (u32, u32)) -> Option<Vec<i16>> {
+    /// `stems` gets each part on its own too.
+    pub fn mix(&self, game: &[i16], fmt: (u32, u32), stems: Option<&mut Stems>) -> Option<Vec<i16>> {
         let s = *self.settings.lock().unwrap();
         let active = self.active.load(Ordering::Relaxed);
         let aux: Vec<Arc<MicBus>> =
@@ -395,7 +405,7 @@ impl MicBus {
         // The scene's volume glides across the chunk, so it never clicks.
         let scene = self.scene_gain.now();
         let was = std::mem::replace(&mut *self.scene_was.lock().unwrap(), scene);
-        if !active && aux.is_empty() && (s.game_volume - 1.0).abs() < 0.001 && was == 1.0 && scene == 1.0 && self.files.get().is_none_or(|f| f.idle()) {
+        if stems.is_none() && !active && aux.is_empty() && (s.game_volume - 1.0).abs() < 0.001 && was == 1.0 && scene == 1.0 && self.files.get().is_none_or(|f| f.idle()) {
             return None;
         }
         let fits = fmt == (2, RATE as u32);
@@ -439,15 +449,28 @@ impl MicBus {
                 (*g as f32 * gg * sg + m).clamp(-32768.0, 32767.0) as i16
             })
             .collect();
+        let mut other = vec![0i16; if fits { n } else { 0 }];
         if fits {
             for a in &aux {
-                a.add_into(&mut out, s.delay_ms);
+                a.add_into(&mut other, s.delay_ms);
             }
             if let Some(f) = self.files.get().and_then(|f| f.pull(n, voice_duck)) {
-                for (o, x) in out.iter_mut().zip(f) {
+                for (o, x) in other.iter_mut().zip(f) {
                     *o = (*o as f32 + x).clamp(-32768.0, 32767.0) as i16;
                 }
             }
+            for (o, x) in out.iter_mut().zip(&other) {
+                *o = o.saturating_add(*x);
+            }
+        }
+        if let Some(st) = stems {
+            // (The game not turned down under your voice: that can be done
+            // when editing.)
+            st.game = game.iter().enumerate().map(|(i, g)| (*g as f32 * s.game_volume * (was + (scene - was) * (i as f32 / n as f32))).clamp(-32768.0, 32767.0) as i16).collect();
+            st.voice = mic.iter().map(|m| (*m as f32 * mv).clamp(-32768.0, 32767.0) as i16).collect();
+            st.voice.resize(n, 0);
+            st.other = other;
+            st.other.resize(n, 0);
         }
         Some(out)
     }
@@ -650,7 +673,7 @@ Error opening input file dummy."#;
         let game = vec![1000i16; 960];
         // Nothing from the mic yet: game at half volume only.
         assert!(
-            bus.mix(&game, (2, 48_000))
+            bus.mix(&game, (2, 48_000), None)
                 .unwrap()
                 .iter()
                 .all(|s| *s == 500)
@@ -658,14 +681,14 @@ Error opening input file dummy."#;
         bus.push(&vec![2000i16; 960]);
         // 10 ms delay: 960 samples must stay queued first.
         assert!(
-            bus.mix(&game, (2, 48_000))
+            bus.mix(&game, (2, 48_000), None)
                 .unwrap()
                 .iter()
                 .all(|s| *s == 500)
         );
         bus.push(&vec![2000i16; 960]);
         assert!(
-            bus.mix(&game, (2, 48_000))
+            bus.mix(&game, (2, 48_000), None)
                 .unwrap()
                 .iter()
                 .all(|s| *s == 2500)
@@ -674,7 +697,7 @@ Error opening input file dummy."#;
         bus.push(&vec![2000i16; 960]);
         bus.push(&vec![2000i16; 960]);
         assert!(
-            bus.mix(&game, (2, 48_000))
+            bus.mix(&game, (2, 48_000), None)
                 .unwrap()
                 .iter()
                 .all(|s| *s == 500)
@@ -687,6 +710,6 @@ Error opening input file dummy."#;
             duck: false,
             delay_ms: 10,
         });
-        assert!(bus.mix(&game, (2, 48_000)).is_none());
+        assert!(bus.mix(&game, (2, 48_000), None).is_none());
     }
 }
