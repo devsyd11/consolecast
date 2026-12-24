@@ -11,6 +11,7 @@ use crate::sysstats::Cpu;
 use crate::discovery::{self, Found};
 use crate::h264;
 use crate::psn;
+use crate::signin;
 use crate::streamer::{self, Encoder, Mode, Pipeline, Preview, Stats, PREVIEW_H, PREVIEW_W};
 use crate::studio::Studio;
 use crate::transition::Transition;
@@ -671,6 +672,12 @@ pub struct ConsoleCastApp {
     // pairing wizard
     redo_sign_in: bool,
     redirect_input: String,
+    /// Sony's page, open in its own window.
+    sign_in: Option<signin::SignIn>,
+    /// Signing in with the user's browser instead of our window.
+    sign_in_browser: bool,
+    /// Why the last try ended without a sign-in.
+    sign_in_note: Option<String>,
     account_input: String,
     account_task: Option<Task<[u8; 8]>>,
     pin: String,
@@ -790,6 +797,9 @@ impl ConsoleCastApp {
             last_meter: Instant::now(),
             redo_sign_in: false,
             redirect_input: String::new(),
+            sign_in: None,
+            sign_in_browser: false,
+            sign_in_note: None,
             account_input,
             account_task: None,
             pin: String::new(),
@@ -1544,14 +1554,21 @@ impl ConsoleCastApp {
         if let Some(r) = take_task(&mut self.dest_test) {
             self.dest_test_result = Some((self.dest_sel, r));
         }
+        if let Some(o) = self.sign_in.as_ref().and_then(|s| s.take_outcome()) {
+            self.sign_in = None;
+            self.sign_in_ended(ctx, o);
+        }
         if let Some(r) = take_task(&mut self.account_task) {
             match r {
                 Ok(id) => {
                     self.cfg.psn_account_id = config::encode_account_id(id);
                     self.account_input = self.cfg.psn_account_id.clone();
                     self.redo_sign_in = false;
+                    self.sign_in_browser = false;
+                    self.sign_in_note = None;
+                    self.redirect_input.clear();
                     self.save();
-                    self.pair_msg = Some(Ok("Signed in. Your account ID is saved.".into()));
+                    self.pair_msg = Some(Ok("You're signed in. You won't need to do this again.".into()));
                 }
                 Err(e) => self.pair_msg = Some(Err(e)),
             }
@@ -3772,7 +3789,7 @@ impl ConsoleCastApp {
         let w = ui.available_width();
         let cw = (w - 24.0) / 3.0;
         let steps = [
-            ("PlayStation sign-in", if have_id { "Account ID saved" } else { "Sign in on Sony's page" }, if have_id && step != 1 { 0 } else if step == 1 { 1 } else { 2 }),
+            ("PlayStation sign-in", if have_id { "Account ID saved" } else { "Sign in once" }, if have_id && step != 1 { 0 } else if step == 1 { 1 } else { 2 }),
             ("Link your console", "IP address and pairing code", if paired && step != 2 { 0 } else if step == 2 { 1 } else { 2 }),
             ("Stream keys", "Add them under Platforms", 2),
         ];
@@ -3843,54 +3860,180 @@ impl ConsoleCastApp {
 
     fn sign_in_info(&self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 12.0;
-        ui.label(RichText::new("Sign in to PlayStation").font(heading(20.0)).color(TEXT));
-        ui.label(RichText::new(
-            "ConsoleCast needs your PSN account ID to pair with the PS5. You sign in on Sony's own page in your browser, \
-             then paste the address you land on.",
-        ).size(14.0).color(MUTED));
-        ui.horizontal_wrapped(|ui| {
-            for s in ["Open sign-in", "Sign in", "Copy the address", "Paste it here"] {
-                path_chip(ui, s);
-            }
-        });
-        lock_note(ui, "ConsoleCast never sees your PlayStation password.");
+        let (title, text, steps): (&str, &str, &[&str]) = if self.sign_in_browser {
+            (
+                "Sign in with your browser",
+                "Sony's page opens in your browser. After you sign in, copy the address of the page you land on and paste it here.",
+                &["Open sign-in", "Sign in", "Copy the address", "Paste it here"],
+            )
+        } else {
+            (
+                "Sign in to PlayStation",
+                "This lets ConsoleCast pair with your PS5 or PS4. Sony's sign-in page opens in a small window. \
+                 When you're done, it closes by itself.",
+                &[],
+            )
+        };
+        ui.label(RichText::new(title).font(heading(20.0)).color(TEXT));
+        ui.label(RichText::new(text).size(14.0).color(MUTED));
+        if !steps.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for s in steps {
+                    path_chip(ui, s);
+                }
+            });
+        }
+        lock_note(ui, "ConsoleCast never reads or saves your password.");
     }
 
     fn sign_in_form(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 8.0;
-        if big_button(ui, Vec2::new(ui.available_width(), 48.0), "Open PlayStation sign-in", RAISED, TEXT, None, true).clicked() {
+        let busy = self.account_task.is_some();
+        if self.sign_in_browser {
+            self.browser_form(ui, busy);
+        } else {
+            self.window_form(ui, busy);
+        }
+    }
+
+    /// Signing in through our own window.
+    fn window_form(&mut self, ui: &mut egui::Ui, busy: bool) {
+        if let Some(note) = self.sign_in_note.clone() {
+            note_box(ui, &note);
+            ui.add_space(4.0);
+        }
+        let open = self.sign_in.is_some();
+        let label = match (busy, open) {
+            (true, _) => "Finishing sign-in…",
+            (_, true) => "Waiting for you to sign in…",
+            _ if self.sign_in_note.is_some() => "Try again",
+            _ => "Sign in to PlayStation",
+        };
+        if big_button(ui, Vec2::new(ui.available_width(), 52.0), label, ACCENT, BG, None, !busy && !open).clicked() {
+            self.open_sign_in(ui.ctx());
+        }
+        if open {
+            ui.label(RichText::new("Sony's page is open in its own window. If you don't see it, look behind this one.").size(12.0).color(MUTED));
+        }
+        ui.add_space(4.0);
+        if !busy {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                if link_button(ui, "Use my browser instead").clicked() {
+                    self.sign_in = None;
+                    self.sign_in_note = None;
+                    self.sign_in_browser = true;
+                }
+                if open && link_button(ui, "Cancel").clicked() {
+                    self.sign_in = None;
+                }
+            });
+        }
+        self.account_id_field(ui);
+        self.pair_message(ui);
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| self.keep_account(ui));
+    }
+
+    /// The backup: sign in with a browser, and paste the address.
+    fn browser_form(&mut self, ui: &mut egui::Ui, busy: bool) {
+        if let Some(note) = self.sign_in_note.clone() {
+            note_box(ui, &note);
+            ui.add_space(4.0);
+        }
+        if big_button(ui, Vec2::new(ui.available_width(), 48.0), "Open sign-in in my browser", RAISED, TEXT, None, true).clicked() {
             let _ = open::that(psn::login_url());
         }
         ui.add_space(10.0);
         field_label(ui, "Address of the page you land on");
         ui.add(field(&mut self.redirect_input, "https://remoteplay.dl.playstation.net/…").desired_width(f32::INFINITY));
         ui.label(RichText::new("It starts with remoteplay.dl.playstation.net").size(12.0).color(DIM));
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        if !busy && link_button(ui, "Back to the sign-in window").clicked() {
+            self.sign_in_browser = false;
+            self.sign_in_note = None;
+        }
+        self.account_id_field(ui);
+        self.pair_message(ui);
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            let label = if busy { "Checking…" } else { "Finish sign-in" };
+            let can = !busy && !self.redirect_input.trim().is_empty();
+            if big_button(ui, Vec2::new(ui.available_width(), 52.0), label, ACCENT, BG, None, can).clicked() {
+                let input = self.redirect_input.clone();
+                self.look_up_account(ui.ctx(), input);
+            }
+            self.keep_account(ui);
+        });
+    }
+
+    fn account_id_field(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new(RichText::new("I already have my account ID").size(12.0).color(MUTED)).default_open(false).show(ui, |ui| {
             if ui.add(field(&mut self.account_input, "Base64, e.g. AbCdEfGhIjk=").desired_width(f32::INFINITY)).changed()
                 && config::decode_account_id(&self.account_input).is_ok()
             {
                 self.cfg.psn_account_id = self.account_input.trim().to_string();
+                self.sign_in = None;
                 self.save();
             }
         });
-        self.pair_message(ui);
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-            let busy = self.account_task.is_some();
-            let label = if busy { "Checking…" } else { "Get account ID" };
-            let can = !busy && !self.redirect_input.trim().is_empty();
-            if big_button(ui, Vec2::new(ui.available_width(), 52.0), label, ACCENT, BG, None, can).clicked() {
-                let input = self.redirect_input.clone();
-                self.pair_msg = None;
-                self.account_task = Some(spawn_task(ui.ctx(), move || psn::account_id_from_redirect(&input)));
+    }
+
+    /// When signing in again: a way back to the account that's already saved.
+    fn keep_account(&mut self, ui: &mut egui::Ui) {
+        if self.redo_sign_in && config::decode_account_id(&self.account_input).is_ok() {
+            ui.add_space(6.0);
+            if pill_button(ui, "Keep my saved account").clicked() {
+                self.redo_sign_in = false;
+                self.sign_in = None;
+                self.sign_in_browser = false;
+                self.sign_in_note = None;
             }
-            if self.redo_sign_in && config::decode_account_id(&self.account_input).is_ok() {
-                ui.add_space(6.0);
-                if pill_button(ui, "Keep my saved account").clicked() {
-                    self.redo_sign_in = false;
-                }
-            }
+        }
+    }
+
+    fn open_sign_in(&mut self, ctx: &egui::Context) {
+        self.pair_msg = None;
+        self.sign_in_note = None;
+        let center = ctx.input(|i| {
+            let r = i.viewport().outer_rect?;
+            let c = r.center() * i.pixels_per_point;
+            Some((c.x as i32, c.y as i32))
         });
+        let c2 = ctx.clone();
+        match signin::SignIn::open(&psn::login_url(), center, move || c2.request_repaint()) {
+            Ok(s) => self.sign_in = Some(s),
+            Err(e) => self.sign_in_ended(ctx, signin::Outcome::Failed(format!("{e:#}"))),
+        }
+    }
+
+    fn sign_in_ended(&mut self, ctx: &egui::Context, outcome: signin::Outcome) {
+        use signin::Outcome;
+        // Back to ConsoleCast, which may be behind other windows by now.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        match outcome {
+            // Sony also sends people here when they back out of its page.
+            Outcome::Landed(url) if !psn::has_code(&url) => {
+                self.sign_in_note = Some("The sign-in wasn't finished. Try again, or sign in with your browser.".into());
+            }
+            Outcome::Landed(url) => self.look_up_account(ctx, url),
+            Outcome::Closed => {
+                self.sign_in_note = Some("The window closed before you finished signing in. Try again, or sign in with your browser.".into());
+            }
+            Outcome::Browser => {
+                self.sign_in_note = None;
+                self.sign_in_browser = true;
+            }
+            Outcome::Failed(e) => {
+                self.sign_in_browser = true;
+                self.sign_in_note = Some(format!("The sign-in window couldn't open, so use your browser this time. ({e})"));
+            }
+        }
+    }
+
+    fn look_up_account(&mut self, ctx: &egui::Context, landed: String) {
+        self.pair_msg = None;
+        self.sign_in_note = None;
+        self.account_task = Some(spawn_task(ctx, move || psn::account_id_from_redirect(&landed)));
     }
 
     fn ps5_info(&self, ui: &mut egui::Ui) {
@@ -4417,6 +4560,14 @@ fn chip(painter: &egui::Painter, at: Pos2, text: &str, bg: Color32, fg: Color32,
 }
 
 /// Returns true when the user dismissed the banner.
+/// Something to know before going on; not an error.
+fn note_box(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new().fill(WARN_BG).stroke(Stroke::new(1.0, Color32::from_rgb(0x6B, 0x5A, 0x12))).corner_radius(12).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(RichText::new(text).size(13.0).color(TEXT)).wrap());
+    });
+}
+
 fn banner(ui: &mut egui::Ui, text: &str, error: bool) -> bool {
     let (bg, border, fg) = if error { (RED_BG, RED_BORDER, RED_SOFT) } else { (OK_BG, Color32::from_rgb(0x1F, 0x4D, 0x2E), OK_GREEN) };
     let mut dismissed = false;

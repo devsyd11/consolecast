@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<style>
+html,body{margin:0;height:100%;overflow:hidden}
+body{display:flex;align-items:center;gap:10px;padding:0 14px;box-sizing:border-box;background:#141416;color:#d4d4d8;font:13px "Segoe UI",-apple-system,sans-serif;border-bottom:1px solid #2a2a2e;user-select:none;cursor:default}
+svg{flex:none}
+#site{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button{flex:none;height:32px;border:0;background:none;color:#c5f04a;font:inherit;text-decoration:underline;cursor:pointer;border-radius:8px}
+button:hover{color:#e2ff8a}
+button:focus-visible{outline:2px solid #c5f04a}
+</style>
+<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+<span id="site">Opening Sony’s page…</span>
+<button onclick="window.ipc.postMessage('browser')">Use my browser instead</button>
+<script>
+addEventListener('contextmenu', e => e.preventDefault());
+function site(s) { if (s) document.getElementById('site').textContent = s; }
+</script>
+</html>

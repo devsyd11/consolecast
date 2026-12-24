@@ -23,6 +23,7 @@ mod overlays;
 mod psn;
 mod remote;
 mod replay;
+mod signin;
 mod source;
 mod streamer;
 mod toast;
@@ -37,6 +38,8 @@ fn main() -> eframe::Result {
     // The helper watchdog runs as a copy of this program (see child.rs).
     #[cfg(unix)]
     child::run_if_watchdog();
+    // So does the PlayStation sign-in window (see signin.rs).
+    signin::run_if_sign_in();
     chiaki::init();
     config::migrate_from_livebridge();
     let mut viewport = eframe::egui::ViewportBuilder::default()

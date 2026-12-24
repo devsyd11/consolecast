@@ -97,12 +97,15 @@ You also need **ffmpeg**:
 
 ### 2. Link your console (once)
 
-1. On the **Stream** screen, click **Set up your console**, then **Open
-   PlayStation sign-in**, and sign in on Sony's page. ConsoleCast never sees
-   your password.
-2. Copy the address of the page you land on (it starts with
-   `remoteplay.dl.playstation.net`), paste it into the box and click **Get
-   account ID**.
+1. On the **Stream** screen, click **Set up your console**, then **Sign in to
+   PlayStation**.
+2. Sign in on Sony's page, which opens in a small window. When you're done, it
+   closes by itself. ConsoleCast never reads or saves your password.
+
+   If the page doesn't work there, click **Use my browser instead**: sign in
+   with your browser, then copy the address of the page you land on (it starts
+   with `remoteplay.dl.playstation.net`), paste it into the box and click
+   **Finish sign-in**.
 3. Turn on Remote Play on the console and get its 8-digit code:
 
    | Console | Where to find it |
@@ -442,6 +445,7 @@ choose **Open** the first time.
 | `csrc/lb_shim.c` | Small C layer over libchiaki (pairing and session) |
 | `src/chiaki.rs` | Safe Rust wrapper around the shim |
 | `src/psn.rs` | One-time PSN account ID lookup (OAuth code exchange) |
+| `src/signin.rs` | The PlayStation sign-in window: Sony's page in WebView2 or WebKit, run as a separate process |
 | `src/discovery.rs` | Finds PS5s and PS4s on the network (ready / rest mode) and wakes them |
 | `src/streamer.rs` | ffmpeg pipelines: the preview, and one hardware H.264 (NVENC/AMF/QSV or VideoToolbox) + AAC output per platform, recording or replay buffer, with the camera and overlay layers |
 | `src/flv.rs` | macOS: wraps the console's video in FLV with arrival timestamps for ffmpeg |

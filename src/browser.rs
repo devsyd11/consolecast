@@ -356,6 +356,13 @@ mod job {
     }
 }
 
+/// Makes a helper end with ConsoleCast. On macOS the watchdog does that
+/// (see `child.rs`).
+pub fn tie(_child: &std::process::Child) {
+    #[cfg(windows)]
+    job::tie(_child);
+}
+
 /// Edge or Chrome, wherever it's installed.
 pub fn find_browser() -> Option<PathBuf> {
     let mut list: Vec<PathBuf> = Vec::new();

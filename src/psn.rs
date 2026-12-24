@@ -1,6 +1,8 @@
 //! One-time lookup of the PSN account ID, the same way chiaki-ng does it:
-//! the user signs in on Sony's own page in their browser, then pastes the
-//! address they land on. We never see their password.
+//! the user signs in on Sony's own page, and the address they land on holds
+//! a code we trade for the ID. The page opens in our sign-in window (see
+//! `signin.rs`), or in their browser, and then they paste that address.
+//! We never read their password.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -10,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 const CLIENT_ID: &str = "ba495a24-818c-472b-b12d-ff231c1b5745";
 const CLIENT_SECRET: &str = "mvaiZkRsAsI1IBkY";
 const TOKEN_URL: &str = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token";
-const REDIRECT: &str = "https://remoteplay.dl.playstation.net/remoteplay/redirect";
+pub const REDIRECT: &str = "https://remoteplay.dl.playstation.net/remoteplay/redirect";
 const SCOPE: &str = "psn:clientapp referenceDataService:countryConfig.read \
 pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update";
 
@@ -39,6 +41,11 @@ fn extract_code(input: &str) -> Result<String> {
         .map(|c| c.to_string())
         .filter(|c| !c.is_empty())
         .ok_or_else(|| anyhow!("That address has no sign-in code in it. Sign in again and copy the address once the page has loaded."))
+}
+
+/// Whether Sony's landing address holds a sign-in code.
+pub fn has_code(url: &str) -> bool {
+    extract_code(url).is_ok()
 }
 
 fn basic_auth() -> String {
@@ -96,5 +103,6 @@ mod tests {
     #[test]
     fn url_without_code_is_an_error() {
         assert!(extract_code("https://remoteplay.dl.playstation.net/remoteplay/redirect?cid=1").is_err());
+        assert!(!has_code("https://remoteplay.dl.playstation.net/remoteplay/redirect?error=login_required"));
     }
 }
