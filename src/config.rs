@@ -310,6 +310,9 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     /// The profile last used or saved; empty = none.
     pub profile: String,
+    /// "Get started" shows on the Stream screen. None until the first load
+    /// decides (see `normalized`); going live turns it off.
+    pub guide: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1212,6 +1215,11 @@ impl Config {
                 });
             }
         }
+        // From before "Get started" existed: people who are set up don't need it.
+        if self.guide.is_none() {
+            let video = self.source.kind != SourceKind::Console || !self.consoles.is_empty();
+            self.guide = Some(!(video && self.destinations.iter().any(|d| d.ready())));
+        }
         if self.selected >= self.consoles.len() {
             self.selected = 0;
         }
@@ -1433,6 +1441,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_is_for_new_users() {
+        assert_eq!(Config::default().normalized().guide, Some(true));
+        let mut c = Config { consoles: vec![Console::default()], ..Default::default() }.normalized();
+        assert_eq!(c.guide, Some(true)); // nowhere to stream yet
+        c.destinations[1].key = "live_key".into();
+        assert_eq!(c.clone().normalized().guide, Some(true)); // halfway: it stays
+        c.guide = None;
+        assert_eq!(c.normalized().guide, Some(false)); // set up before it existed
+    }
 
     #[test]
     fn old_overlays_become_the_gameplay_scene() {

@@ -12,7 +12,8 @@ with your controller as usual.
 
 ![A tour of ConsoleCast: the Consoles, Stream and Destinations screens, then a framed webcam on the Camera & mic screen](docs/demo.gif)
 
-*The tour shows the Consoles, Stream and Destinations screens. On the Camera & mic
+*The tour shows the Consoles, Stream and Destinations screens (recorded before the
+sidebar got names; Destinations is now called Platforms). On the Camera & mic
 screen, the webcam goes into the Gamer HUD, Circle, Glitch and Esports frames,
 changes colour and gets a gamertag. The test picture stands in for a webcam.*
 
@@ -64,7 +65,17 @@ You also need **ffmpeg**:
 
 ## Using it
 
-1. **Pair once.** Do this on the pairing screen:
+ConsoleCast opens on the **Stream** screen. The first time, a **Get started**
+list there takes you through each step, and the big button on the right always
+shows what to do next: set up your console, connect it, add a platform, go
+live. The list goes away after your first stream; bring it back under
+**Settings → Help**.
+
+The sidebar has what you need to stream under **Set up** (Stream, Console,
+Platforms, Camera & mic) and the extras under **Make it yours** (Scenes,
+Sounds, Chat & alerts), with **Settings** at the bottom.
+
+1. **Pair once.** Click **Set up your console**:
    - Click **Open PlayStation sign-in** and sign in on Sony's page.
    - Copy the address of the page you land on (it starts with
      `remoteplay.dl.playstation.net`) and paste it into the box, then click
@@ -74,7 +85,7 @@ You also need **ffmpeg**:
    - Type the PS5's IP address and the 8-digit code into ConsoleCast and click
      **Pair PS5**.
 2. **Go live.**
-   - Open **Destinations** (the globe in the sidebar) and paste the stream
+   - Open **Platforms** and paste the stream
      key for each platform you use:
      - Facebook: **Live Producer → Streaming software**
      - Twitch: **Creator Dashboard → Settings → Stream**
@@ -86,8 +97,8 @@ You also need **ffmpeg**:
    - On Facebook, press **Go live** in Live Producer too to make the video
      public.
 
-**More than one PS5?** Open **Consoles** (the gamepad in the sidebar) and use
-**Add a PS5** for each one. Pick the one to stream from there. ConsoleCast
+**More than one PS5?** Open **Console** in the sidebar and use
+**Add a console** for each one. Pick the one to stream from there. ConsoleCast
 shows whether each PS5 is ready or in rest mode, can wake one from rest mode
 (turn on *Enable Turning On PS5 from Network* in the PS5's Power Saving
 settings), and follows a PS5 that gets a new IP address from your router.
@@ -103,7 +114,7 @@ may find devices on your local network. Click **Allow**: without it the app
 can't reach the PS5. If you clicked Don't Allow, turn it back on in **System
 Settings → Privacy & Security → Local Network**.
 
-**Camera & mic.** Open **Camera & mic** (the camera in the sidebar):
+**Camera & mic.** Open **Camera & mic** in the sidebar:
 
 - Turn on **Camera**, pick your webcam and a frame: Neon, Gamer HUD,
   Circle, Glitch, Arcade or Esports, in one of six colours, with your
@@ -142,7 +153,7 @@ the card, and its audio device as the game sound), or **Screen** to stream
 one of this computer's screens (with Stereo Mix or VB-Cable as the sound).
 Then press **Start**; everything else works as with a console.
 
-**Scenes.** Open **Scenes** (the layers in the sidebar). ConsoleCast starts
+**Scenes.** Open **Scenes** in the sidebar. ConsoleCast starts
 with *Starting soon*, *Gameplay*, *Be right back* and *Ending*; add, rename or
 delete your own. Each scene has:
 
@@ -157,12 +168,12 @@ delete your own. Each scene has:
   (WebM or MOV with transparency), with its sound. Set its size and volume,
   whether it loops, disappears or stays at the end, and whether it starts over
   when its scene shows. Videos play at up to 30 pictures a second.
-- Twitch chat: type your channel under Chat and alerts to read your chat
+- Twitch chat: type your channel under Chat & alerts to read your chat
   there (no login needed), and add a Chat overlay to show the latest messages
   on stream. Messages that moderators remove disappear from it too.
 - Alerts: add an Alerts overlay and new subs, gifted subs, raids and bits from
   your Twitch chat pop up on stream, one after another. Pick which ones under
-  Chat and alerts, and try each with its test button.
+  Chat & alerts, and try each with its test button.
   Each kind can have its own sound.
 - Phone remote: switch it on under Settings and open the address it shows on
   your phone (same Wi-Fi) to connect the console, switch scenes, record, save
@@ -184,7 +195,7 @@ scene and get it ready while the stream keeps the current one, then press
 live, changes show right away. If no scene had a cover or overlays when you
 went live, they join the next time you go live.
 
-**Sounds and music.** Open **Sounds and music** (the notes in the sidebar):
+**Sounds and music.** Open **Sounds** in the sidebar:
 
 - **Soundboard**: add sound files and play them with a click, a hotkey for
   each, or from your phone.
@@ -223,7 +234,7 @@ replay buffer, show / hide the camera or overlays, and switch scenes.
 AV1 for recordings when your graphics card can make them. Streams always use
 H.264. Each destination can also take a bitrate you choose yourself.
 
-**Stats** (the bars in the sidebar) shows CPU use, the console's frame rate
+**Stats**, under **Settings → Help**, shows CPU use, the console's frame rate
 and losses, and for each platform and recording its frame rate, bitrate,
 dropped frames and speed.
 
@@ -231,7 +242,7 @@ dropped frames and speed.
 
 - Use wired Ethernet for both the PS5 and the computer. Each platform adds its
   own upload (8 Mbps at 1080p60, 6 Mbps for Twitch); keep your upload about
-  1.5× the total shown on the Destinations screen.
+  1.5× the total shown on the Platforms screen.
 - The PSN account you pair with must be a user on that PS5. It can be a second
   account, not the one you play on.
 - Facebook may mute or cut streams that play copyrighted music. Turn off

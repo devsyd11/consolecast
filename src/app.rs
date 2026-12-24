@@ -47,7 +47,7 @@ const PREVIEW_TEXTURE: egui::TextureOptions = egui::TextureOptions {
     ..egui::TextureOptions::LINEAR
 };
 
-const SIDEBAR_W: f32 = 72.0;
+const SIDEBAR_W: f32 = 164.0;
 const ASIDE_W: f32 = 340.0;
 
 fn heading(size: f32) -> FontId {
@@ -506,6 +506,36 @@ enum Screen {
     Settings,
 }
 
+/// The way to a live stream, in order. The big button on the Stream screen
+/// and "Get started" both show the one that's next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// Link a console, or choose the capture card.
+    SetUp,
+    /// Connect the console, or start the capture.
+    Start,
+    /// Add a platform or switch one on.
+    Platform,
+    GoLive,
+}
+
+fn step_after(set_up: bool, connected: bool, platform: bool) -> Step {
+    match (connected, platform) {
+        (false, _) if !set_up => Step::SetUp,
+        (false, _) => Step::Start,
+        (true, false) => Step::Platform,
+        (true, true) => Step::GoLive,
+    }
+}
+
+/// How a "Get started" step looks.
+#[derive(Clone, Copy, PartialEq)]
+enum RowState {
+    Done,
+    Next,
+    Later,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Check {
     Ok,
@@ -630,7 +660,7 @@ pub struct ConsoleCastApp {
     confirm_remove: Option<usize>,
     /// Destination being edited on the Destinations screen.
     dest_sel: usize,
-    /// "Test connection" result on the Destinations screen.
+    /// "Test connection" result on the Platforms screen.
     dest_test: Option<Task<()>>,
     dest_test_result: Option<(usize, Result<(), String>)>,
     show_key: bool,
@@ -668,8 +698,8 @@ impl ConsoleCastApp {
         let ffmpeg = streamer::find_ffmpeg(&cfg.ffmpeg_path);
         let encoder = ffmpeg.clone().map(|f| spawn_task(&ctx, move || Ok(streamer::detect_encoder(&f))));
         let net_check = Some(check_servers(&ctx, &cfg));
-        // Opens on the list of paired PS5s, so the console is picked each time.
-        let screen = if cfg.console().is_some() && cfg.account_id().is_ok() { Screen::Consoles } else { Screen::Pairing };
+        // Always the same first screen: its button and "Get started" lead on.
+        let screen = Screen::Main;
         let account_input = cfg.psn_account_id.clone();
         ConsoleCastApp {
             cfg,
@@ -1231,7 +1261,7 @@ impl ConsoleCastApp {
         self.error = None;
         let chosen = self.chosen_destinations();
         if chosen.is_empty() {
-            self.error = Some("Turn on at least one destination with a stream key.".into());
+            self.error = Some("Turn on at least one platform with a stream key.".into());
             return;
         }
         self.stop_outputs();
@@ -1253,6 +1283,10 @@ impl ConsoleCastApp {
             self.error = Some(format!("Couldn't start {}", failed.join(" · ")));
         }
         self.live = true;
+        if self.cfg.guide != Some(false) {
+            self.cfg.guide = Some(false); // they know the way now
+            self.save();
+        }
         self.stop_requested = false;
         self.live_since = Some(Instant::now());
         self.ps5_lost_since = None;
@@ -1855,7 +1889,7 @@ impl eframe::App for ConsoleCastApp {
                 let full = ui.available_rect_before_wrap();
                 let side = Rect::from_min_size(full.min, Vec2::new(SIDEBAR_W, full.height()));
                 self.sidebar(ui, side);
-                let content = Rect::from_min_max(Pos2::new(side.right(), full.top()), full.max).shrink(28.0);
+                let content = Rect::from_min_max(Pos2::new(side.right(), full.top()), full.max).shrink(if full.width() < 1100.0 { 20.0 } else { 28.0 });
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content).layout(egui::Layout::top_down(egui::Align::LEFT)));
                 let ui = &mut child;
                 match self.screen {
@@ -1873,9 +1907,13 @@ impl eframe::App for ConsoleCastApp {
 
         if self.show_log {
             let mut open = true;
-            egui::Window::new("Log").open(&mut open).default_size([640.0, 320.0]).show(&ctx, |ui| {
+            egui::Window::new("Log").open(&mut open).default_pos([SIDEBAR_W + 40.0, 100.0]).default_size([640.0, 320.0]).show(&ctx, |ui| {
                 egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                    for l in self.hub.log.lock().unwrap().iter() {
+                    let log = self.hub.log.lock().unwrap();
+                    if log.is_empty() {
+                        ui.label(RichText::new("Nothing has happened yet.").size(12.0).color(MUTED));
+                    }
+                    for l in log.iter() {
                         ui.label(RichText::new(l).monospace().size(12.0).color(LABEL));
                     }
                 });
@@ -1913,8 +1951,6 @@ enum Icon {
     Globe,
     Gamepad,
     Gear,
-    Chart,
-    Log,
 }
 
 impl ConsoleCastApp {
@@ -1922,58 +1958,65 @@ impl ConsoleCastApp {
         let painter = ui.painter_at(rect);
         painter.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, BORDER));
 
-        // Logo: the app icon
-        let logo = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 40.0), Vec2::splat(44.0));
+        // Logo: the app icon and name
+        let logo = Rect::from_center_size(Pos2::new(rect.left() + 34.0, rect.top() + 38.0), Vec2::splat(36.0));
         let tex = self.logo.get_or_insert_with(|| {
             let icon = eframe::icon_data::from_png_bytes(crate::ICON_PNG).unwrap_or_default();
             let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
             ui.ctx().load_texture("logo", img, PREVIEW_TEXTURE)
         });
         egui::Image::new((tex.id(), logo.size())).paint_at(ui, logo);
-        ui.interact(logo, egui::Id::unique("lb-logo"), Sense::hover()).on_hover_text("ConsoleCast");
+        painter.text(logo.right_center() + Vec2::new(9.0, 0.0), Align2::LEFT_CENTER, "ConsoleCast", heading(14.5), TEXT);
 
-        let items = [
+        const ROW: f32 = 40.0;
+        let set_up = [
             (Icon::Stream, "Stream", self.screen == Screen::Main),
+            (Icon::Gamepad, "Console", matches!(self.screen, Screen::Consoles | Screen::Pairing)),
+            (Icon::Globe, "Platforms", self.screen == Screen::Destinations),
             (Icon::Camera, "Camera & mic", self.screen == Screen::Studio),
-            (Icon::Layers, "Scenes", self.screen == Screen::Overlays),
-            (Icon::Chat, "Chat and alerts", self.screen == Screen::Chat),
-            (Icon::Note, "Sounds and music", self.screen == Screen::Sounds),
-            (Icon::Globe, "Destinations", self.screen == Screen::Destinations),
-            (Icon::Gamepad, "Consoles", matches!(self.screen, Screen::Consoles | Screen::Pairing)),
-            (Icon::Gear, "Settings", self.screen == Screen::Settings),
-            (Icon::Chart, "Stats", self.show_stats),
-            (Icon::Log, "Log", self.show_log),
         ];
-        let gap = ((rect.height() - 108.0 - 26.0) / (items.len() - 1) as f32).clamp(44.0, 54.0);
-        for (i, (icon, tip, active)) in items.into_iter().enumerate() {
-            let r = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 108.0 + i as f32 * gap), Vec2::splat(44.0));
-            let resp = ui.interact(r, egui::Id::unique(("lb-nav", i)), Sense::click()).on_hover_text(tip);
-            let bg = if active { RAISED } else if resp.hovered() { PANEL } else { Color32::TRANSPARENT };
-            painter.rect_filled(r, 12.0, bg);
-            let color = if active { ACCENT } else { MUTED };
-            draw_icon(&painter, icon, r.center(), color);
-            if matches!(icon, Icon::Gear) && self.recording.is_some() {
-                painter.circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 5.0, RAISED);
-                painter.circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 3.5, LIVE_RED);
+        let yours = [
+            (Icon::Layers, "Scenes", self.screen == Screen::Overlays),
+            (Icon::Note, "Sounds", self.screen == Screen::Sounds),
+            (Icon::Chat, "Chat & alerts", self.screen == Screen::Chat),
+        ];
+        let mut y = rect.top() + 72.0;
+        for (title, items) in [("Set up", &set_up[..]), ("Make it yours", &yours[..])] {
+            painter.text(Pos2::new(rect.left() + 20.0, y + 12.0), Align2::LEFT_CENTER, title, FontId::proportional(11.5), DIM);
+            y += 26.0;
+            for &(icon, name, active) in items {
+                self.nav_row(ui, Rect::from_min_size(Pos2::new(rect.left() + 10.0, y), Vec2::new(rect.width() - 20.0, ROW - 2.0)), icon, name, active);
+                y += ROW;
             }
-            if matches!(icon, Icon::Stream) && self.live {
-                painter.circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 5.0, RAISED);
-                painter.circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 3.5, Color32::from_rgb(0xEF, 0x44, 0x44));
-            }
-            if resp.clicked() {
-                match icon {
-                    Icon::Stream if self.cfg.pairing().is_some() || self.cfg.source.kind != config::SourceKind::Console => self.screen = Screen::Main,
-                    Icon::Camera => self.screen = Screen::Studio,
-                    Icon::Layers => self.screen = Screen::Overlays,
-                    Icon::Chat => self.screen = Screen::Chat,
-                    Icon::Note => self.screen = Screen::Sounds,
-                    Icon::Gear => self.screen = Screen::Settings,
-                    Icon::Chart => self.show_stats = !self.show_stats,
-                    Icon::Globe => self.screen = Screen::Destinations,
-                    Icon::Gamepad => self.screen = if self.cfg.consoles.is_empty() { Screen::Pairing } else { Screen::Consoles },
-                    Icon::Log => self.show_log = !self.show_log,
-                    _ => {}
-                }
+            y += 14.0;
+        }
+        let last = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.bottom() - ROW - 12.0), Vec2::new(rect.width() - 20.0, ROW - 2.0));
+        self.nav_row(ui, last, Icon::Gear, "Settings", self.screen == Screen::Settings);
+    }
+
+    /// One screen in the sidebar: its icon and name.
+    fn nav_row(&mut self, ui: &egui::Ui, r: Rect, icon: Icon, name: &str, active: bool) {
+        let painter = ui.painter();
+        let resp = ui.interact(r, egui::Id::unique(("lb-nav", name)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        let bg = if active { RAISED } else if resp.hovered() { PANEL } else { Color32::TRANSPARENT };
+        painter.rect_filled(r, 12.0, bg);
+        draw_icon(painter, icon, r.left_center() + Vec2::new(22.0, 0.0), if active { ACCENT } else { MUTED });
+        painter.text(r.left_center() + Vec2::new(43.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.5), if active { TEXT } else { LABEL });
+        // Live, or recording to a file.
+        if matches!(icon, Icon::Stream) && (self.live || self.recording.is_some()) {
+            painter.circle_filled(r.right_center() - Vec2::new(14.0, 0.0), 3.5, LIVE_RED);
+        }
+        if resp.clicked() {
+            match icon {
+                Icon::Stream => self.screen = Screen::Main,
+                Icon::Gamepad => self.screen = if self.cfg.consoles.is_empty() { Screen::Pairing } else { Screen::Consoles },
+                Icon::Globe => self.screen = Screen::Destinations,
+                Icon::Camera => self.screen = Screen::Studio,
+                Icon::Layers => self.screen = Screen::Overlays,
+                Icon::Note => self.screen = Screen::Sounds,
+                Icon::Chat => self.screen = Screen::Chat,
+                Icon::Gear => self.screen = Screen::Settings,
             }
         }
     }
@@ -2075,14 +2118,22 @@ impl ConsoleCastApp {
         let below = if self.live { 112.0 } else { 108.0 } + 52.0;
         let max_h = (left.height() - 16.0 - below).max(180.0);
         let preview_h = (left.width() * 9.0 / 16.0).min(max_h);
-        self.preview_area(&mut lui, left.width(), preview_h);
-        lui.add_space(12.0);
-        self.scene_strip(&mut lui, false);
-        lui.add_space(14.0);
-        if self.live {
-            self.bitrate_chart(&mut lui);
+        let guide = self.cfg.guide == Some(true) && !self.live;
+        if guide && self.waking.is_none() && matches!(conn, Conn::Idle | Conn::Ended(_)) {
+            // Nothing to preview yet: the steps get the whole space.
+            self.guide_card(&mut lui, left.height());
         } else {
-            self.stat_cards(&mut lui, left.width());
+            self.preview_area(&mut lui, left.width(), preview_h);
+            lui.add_space(12.0);
+            self.scene_strip(&mut lui, false);
+            lui.add_space(14.0);
+            if self.live {
+                self.bitrate_chart(&mut lui);
+            } else if guide {
+                self.guide_next(&mut lui);
+            } else {
+                self.stat_cards(&mut lui, left.width());
+            }
         }
 
         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::LEFT)));
@@ -2100,6 +2151,177 @@ impl ConsoleCastApp {
                     self.ready_panel(ui);
                 }
             });
+    }
+
+    /// What to do next to go live.
+    fn next_step(&self) -> Step {
+        let src = &self.cfg.source;
+        let set_up = match src.kind {
+            config::SourceKind::Console => self.cfg.pairing().is_some() && self.cfg.account_id().is_ok(),
+            config::SourceKind::Capture => !src.device.is_empty(),
+            config::SourceKind::Screen => true,
+        };
+        step_after(set_up, self.conn() == Conn::Connected, !self.chosen_destinations().is_empty())
+    }
+
+    /// The words on the button for `step`.
+    fn step_label(&self, step: Step) -> String {
+        match (step, self.cfg.source.kind) {
+            (Step::SetUp, config::SourceKind::Console) => "Set up your console".into(),
+            (Step::SetUp, _) => "Choose your capture card".into(),
+            (Step::Start, config::SourceKind::Screen) => "Start screen capture".into(),
+            (Step::Start, config::SourceKind::Capture) => "Start capture card".into(),
+            (Step::Start, config::SourceKind::Console) => {
+                if self.console_state(self.cfg.selected) == ConsoleState::Standby {
+                    "Wake & connect".into()
+                } else {
+                    format!("Connect {}", self.cfg.console().map_or("console", |c| c.model()))
+                }
+            }
+            (Step::Platform, _) if self.cfg.destinations.iter().any(|d| d.ready()) => "Turn on a platform".into(),
+            (Step::Platform, _) => "Add a platform".into(),
+            (Step::GoLive, _) => match self.chosen_destinations().len() {
+                0 | 1 => "Go live".into(),
+                n => format!("Go live on {n} platforms"),
+            },
+        }
+    }
+
+    /// Whether the button for `step` can be pressed.
+    fn step_ready(&self, step: Step) -> bool {
+        match step {
+            // The list of capture cards is on the Stream screen itself.
+            Step::SetUp => self.cfg.source.kind == config::SourceKind::Console,
+            Step::GoLive => matches!(self.encoder_ready, Some(Ok(_))),
+            Step::Start | Step::Platform => true,
+        }
+    }
+
+    fn do_step(&mut self, step: Step) {
+        match step {
+            Step::SetUp => self.screen = Screen::Pairing,
+            Step::Start if self.cfg.source.kind == config::SourceKind::Console => self.connect_console(self.cfg.selected),
+            Step::Start => self.connect(),
+            Step::Platform => {
+                // The one that only needs switching on, or else the first.
+                self.dest_sel = self.cfg.destinations.iter().position(|d| d.ready()).unwrap_or(0);
+                self.dest_test_result = None;
+                self.screen = Screen::Destinations;
+            }
+            Step::GoLive => self.go_live(),
+        }
+    }
+
+    /// "Get started": every step to the first stream, each with its button.
+    fn guide_card(&mut self, ui: &mut egui::Ui, height: f32) {
+        let next = self.next_step();
+        let console = self.cfg.source.kind == config::SourceKind::Console;
+        let platforms: Vec<&str> = self.chosen_destinations().iter().map(|&i| self.cfg.destinations[i].platform.short()).collect();
+        let you = self.cfg.camera.enabled || self.cfg.mic.enabled;
+        let mut act = None;
+        let mut hide = false;
+        egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(20).inner_margin(22).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical().id_salt("guide").max_height(height - 46.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Get started").font(heading(20.0)).color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        hide = link_button(ui, "Hide").on_hover_text("Bring it back any time from Settings").clicked();
+                    });
+                });
+                ui.label(RichText::new("Your first stream, one step at a time.").size(13.0).color(MUTED));
+                ui.add_space(12.0);
+
+                let (title, sub) = match (console, next) {
+                    (true, Step::SetUp) => ("Connect your console", "Link your PS5 or PS4 once. No console? Pick a capture card or your screen on the right.".to_string()),
+                    (true, _) => {
+                        let name = self.cfg.console().map(|c| c.label().to_string()).unwrap_or_default();
+                        ("Connect your console", format!("{name} is linked. Connect to see your game here."))
+                    }
+                    (false, Step::SetUp) => ("Start your capture card", "Choose it on the right first.".into()),
+                    (false, _) if self.cfg.source.kind == config::SourceKind::Screen => ("Start your screen capture", "You'll see your screen here before anyone else does.".into()),
+                    (false, _) => ("Start your capture card", "You'll see your game here before anyone else does.".into()),
+                };
+                let first = self.step_label(next);
+                if guide_row(ui, 1, title, &sub, RowState::Next, self.step_ready(next).then_some(first.as_str())) {
+                    act = Some(next);
+                }
+                if platforms.is_empty() {
+                    let label = self.step_label(Step::Platform);
+                    if guide_row(ui, 2, "Add where you stream", "Facebook, Twitch, YouTube, Kick or your own server.", RowState::Later, Some(&label)) {
+                        act = Some(Step::Platform);
+                    }
+                } else {
+                    guide_row(ui, 2, "Add where you stream", &format!("Streaming to {}.", platforms.join(", ")), RowState::Done, None);
+                }
+                if you {
+                    guide_row(ui, 3, "Add your camera and mic", "You're on the stream.", RowState::Done, None);
+                } else if guide_row(ui, 3, "Add your camera and mic", "Optional. You can do this later.", RowState::Later, Some("Open")) {
+                    self.screen = Screen::Studio;
+                }
+                guide_row(ui, 4, "Go live", "Once the steps above are done, the button on the right says Go live.", RowState::Later, None);
+                ui.add_space(8.0);
+                ui.label(RichText::new("Starting soon, Be right back and Ending scenes are already made for you, so you can skip Scenes for now.").size(12.0).color(DIM));
+            });
+        });
+        self.guide_act(act, hide);
+    }
+
+    /// "Get started" under the preview, once there is a picture: only the
+    /// step that's next.
+    fn guide_next(&mut self, ui: &mut egui::Ui) {
+        let next = self.next_step();
+        let you = self.cfg.camera.enabled || self.cfg.mic.enabled;
+        let (title, sub, button) = match next {
+            Step::SetUp | Step::Start => ("Connecting", "Your game shows up here in a moment.", None),
+            Step::Platform => ("Next: add where you stream", "Facebook, Twitch, YouTube, Kick or your own server.", Some(self.step_label(next))),
+            Step::GoLive if you => ("You're ready", "Press Go live when you want viewers to see this.", None),
+            Step::GoLive => ("You're ready to go live", "Want your camera or mic on the stream first? It's optional.", Some("Camera & mic".to_string())),
+        };
+        let mut act = None;
+        let mut hide = false;
+        egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(16).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Get started").size(12.0).strong().color(LABEL));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    hide = link_button(ui, "Hide").on_hover_text("Bring it back any time from Settings").clicked();
+                });
+            });
+            let n = match next {
+                Step::SetUp | Step::Start => 1,
+                Step::Platform => 2,
+                Step::GoLive => 4,
+            };
+            // The camera is optional: Go live stays the brightest button.
+            let state = if next == Step::GoLive && !you { RowState::Later } else { RowState::Next };
+            if guide_row(ui, n, title, sub, state, button.as_deref()) {
+                act = Some(next);
+            }
+        });
+        if act == Some(Step::GoLive) {
+            act = None;
+            self.screen = Screen::Studio;
+        }
+        self.guide_act(act, hide);
+    }
+
+    fn guide_act(&mut self, act: Option<Step>, hide: bool) {
+        if hide {
+            self.cfg.guide = Some(false);
+            self.save();
+        }
+        if let Some(step) = act {
+            self.do_step(step);
+        }
+    }
+
+    /// While "Get started" is on, the screens it opens lead back to it.
+    /// Bright once the step is `done`.
+    fn guide_back(&self, ui: &mut egui::Ui, done: bool) -> bool {
+        let text = "Back to Stream";
+        self.cfg.guide == Some(true) && !self.live && if done { filled_pill(ui, text) } else { pill_button(ui, text) }.clicked()
     }
 
     fn health(&self) -> (String, Option<bool>) {
@@ -2176,6 +2398,8 @@ impl ConsoleCastApp {
                 _ if waking.is_some() => (wake_title.as_str(), wake_sub.as_str()),
                 Conn::Connecting => ("Connecting to your console…", "This usually takes a few seconds"),
                 Conn::Connected => ("Waiting for video…", "Asking the console for a keyframe"),
+                _ if self.cfg.source.kind != config::SourceKind::Console => ("Nothing to show yet", "Press Start to see the picture here"),
+                _ if self.cfg.consoles.is_empty() => ("No console yet", "Set up your console to see your game here"),
                 _ => ("Console not connected", "Press Connect to see your game here"),
             };
             let c = rect.center();
@@ -2357,7 +2581,7 @@ impl ConsoleCastApp {
                 let chosen = self.chosen_destinations();
                 let total: u32 = chosen.iter().map(|&i| self.cfg.destinations[i].kbps(q)).sum();
                 let hint = match chosen.len() {
-                    0 => "No destination on".to_string(),
+                    0 => "No platform on".to_string(),
                     1 => format!("To {}", self.cfg.destinations[chosen[0]].platform.short()),
                     n => format!("{n} platforms in total"),
                 };
@@ -2446,6 +2670,7 @@ impl ConsoleCastApp {
             (Conn::Connected, Some((w, h))) if w == qw && h == qh => (Check::Wait, format!("{} sending {w}×{h}, measuring fps…", self.source_noun())),
             (Conn::Connected, Some((w, h))) => (Check::Warn, format!("{} only sending {w}×{h}", self.source_noun())),
             (Conn::Connected, None) => (Check::Wait, "Waiting for the video…".into()),
+            _ if self.cfg.source.kind != config::SourceKind::Console => (Check::Wait, "Start it to check the picture".into()),
             _ => (Check::Wait, format!("Connect to check the console sends {qh}p")),
         };
         drop(inc);
@@ -2461,7 +2686,7 @@ impl ConsoleCastApp {
             None => Vec::new(),
         };
         let net = if chosen.is_empty() {
-            (Check::Wait, "Servers are checked once a destination is on".to_string())
+            (Check::Wait, "Servers are checked once a platform is on".to_string())
         } else if self.net_ok.is_none() || self.net_check.is_some() {
             (Check::Wait, "Checking the live servers…".to_string())
         } else if !unreachable.is_empty() {
@@ -2470,7 +2695,7 @@ impl ConsoleCastApp {
             (Check::Ok, "Live servers reachable".to_string())
         };
         let dest = match chosen.len() {
-            0 => (Check::Warn, "Turn on a destination with a stream key".to_string()),
+            0 => (Check::Warn, "Turn on a platform with a stream key".to_string()),
             1 => (Check::Ok, format!("Going live on {}", self.cfg.destinations[chosen[0]].platform.short())),
             n => (Check::Ok, format!("Going live on {n} platforms")),
         };
@@ -2481,6 +2706,7 @@ impl ConsoleCastApp {
         let conn = self.conn();
         let connected = conn == Conn::Connected;
         let busy = matches!(conn, Conn::Connecting | Conn::Connected);
+        let next = self.next_step();
         let checks = self.checks();
         let ok = checks.iter().filter(|(c, _)| *c == Check::Ok).count();
 
@@ -2489,7 +2715,13 @@ impl ConsoleCastApp {
         egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.label(RichText::new("Go live").font(heading(20.0)).color(TEXT));
-            let sub = if ok == checks.len() { "Everything checks out. You're ready." } else if connected { "Almost there. Finish the checks below." } else { "Connect your console to get started." };
+            let sub = if ok == checks.len() { "Everything checks out. You're ready." } else if connected { "Almost there. Finish the checks below." } else {
+                match self.cfg.source.kind {
+                    config::SourceKind::Console => "Connect your console to get started.",
+                    config::SourceKind::Capture => "Start your capture card to get started.",
+                    config::SourceKind::Screen => "Start your screen capture to get started.",
+                }
+            };
             ui.label(RichText::new(sub).size(13.0).color(MUTED));
             ui.add_space(14.0);
 
@@ -2595,17 +2827,6 @@ impl ConsoleCastApp {
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             let size = Vec2::new(ui.available_width(), 54.0);
             match conn {
-                Conn::Connected => {
-                    let chosen = self.chosen_destinations();
-                    let can = !chosen.is_empty() && matches!(self.encoder_ready, Some(Ok(_)));
-                    let label = match chosen.len() {
-                        0 | 1 => "Go live".to_string(),
-                        n => format!("Go live on {n} platforms"),
-                    };
-                    if big_button(ui, size, &label, ACCENT, BG, Some(LIVE_RED), can).clicked() {
-                        self.go_live();
-                    }
-                }
                 Conn::Connecting => {
                     if big_button(ui, size, "Cancel", RAISED, LABEL, None, true).clicked() {
                         self.disconnect();
@@ -2616,22 +2837,10 @@ impl ConsoleCastApp {
                         self.cancel_wake();
                     }
                 }
-                _ if self.cfg.source.kind != config::SourceKind::Console => {
-                    let src = &self.cfg.source;
-                    let can = self.ffmpeg.is_some() && (src.kind == config::SourceKind::Screen || !src.device.is_empty());
-                    let label = if src.kind == config::SourceKind::Screen { "Start screen capture" } else { "Start capture card" };
-                    if big_button(ui, size, label, ACCENT, BG, None, can).clicked() {
-                        self.connect();
-                    }
-                }
                 _ => {
-                    let sel = self.cfg.selected;
-                    let can = self.cfg.console().is_some();
-                    let asleep = self.console_state(sel) == ConsoleState::Standby;
-                    let model = self.cfg.console().map_or("console", |c| c.model());
-                    let label = if asleep { "Wake & connect".to_string() } else { format!("Connect {model}") };
-                    if big_button(ui, size, &label, ACCENT, BG, None, can).clicked() {
-                        self.connect_console(sel);
+                    let dot = (next == Step::GoLive).then_some(LIVE_RED);
+                    if big_button(ui, size, &self.step_label(next), ACCENT, BG, dot, self.step_ready(next)).clicked() {
+                        self.do_step(next);
                     }
                 }
             }
@@ -2752,7 +2961,11 @@ impl ConsoleCastApp {
     }
 
     fn destinations_screen(&mut self, ui: &mut egui::Ui) {
-        self.header(ui, "Destinations", "Where your stream goes. Turn on as many as your upload allows.", |_| {});
+        let mut back = false;
+        self.header(ui, "Platforms", "Where your stream goes. Turn on as many as your upload allows.", |ui| back = self.guide_back(ui, !self.chosen_destinations().is_empty()));
+        if back {
+            self.screen = Screen::Main;
+        }
         ui.add_space(20.0);
         if self.live {
             banner(ui, "You're live. Changes here apply the next time you go live.", false);
@@ -2768,6 +2981,11 @@ impl ConsoleCastApp {
         let mut pick = None;
         for (i, d) in self.cfg.destinations.iter_mut().enumerate() {
             let sel = i == self.dest_sel;
+            // Clicking the card (not its switch) opens it in the editor.
+            let card = egui::Id::unique(("lb-dest", i));
+            if card_clicked(&lui, card) {
+                pick = Some(i);
+            }
             let resp = egui::Frame::new()
                 .fill(if sel { RAISED } else { PANEL })
                 .stroke(Stroke::new(1.0, if sel { FIELD_BORDER } else { BORDER }))
@@ -2775,6 +2993,7 @@ impl ConsoleCastApp {
                 .inner_margin(egui::Margin::symmetric(16, 12))
                 .show(&mut lui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.style_mut().interaction.selectable_labels = false; // clicks go to the card
                     ui.horizontal(|ui| {
                         badge(ui, d.platform, 36.0);
                         ui.add_space(6.0);
@@ -2797,11 +3016,7 @@ impl ConsoleCastApp {
                     });
                 })
                 .response;
-            // Clicking the card (not its switch) opens it in the editor.
-            let click = lui.interact(resp.rect, egui::Id::unique(("lb-dest", i)), Sense::click());
-            if click.clicked() && !changed {
-                pick = Some(i);
-            }
+            card_placed(&lui, card, resp.rect);
             lui.add_space(8.0);
         }
         if let Some(i) = pick {
@@ -2835,7 +3050,7 @@ impl ConsoleCastApp {
             }
             ui.add_space(6.0);
             let hint = match on.len() {
-                0 => "Turn on at least one destination.".to_string(),
+                0 => "Turn on at least one platform.".to_string(),
                 n => format!(
                     "{n} platform{} · keep your internet upload above {:.0} Mbps so it never gets tight",
                     if n == 1 { "" } else { "s" },
@@ -3275,7 +3490,7 @@ impl ConsoleCastApp {
     fn consoles_screen(&mut self, ui: &mut egui::Ui) {
         let busy = self.live || self.session.is_some() || self.waking.is_some();
         let mut add = false;
-        self.header(ui, "Consoles", "Pick the console you want to stream from.", |ui| {
+        self.header(ui, "Console", "Pick the console you want to stream from.", |ui| {
             if pill_button(ui, "+ Add a console").clicked() {
                 add = true;
             }
@@ -3324,6 +3539,10 @@ impl ConsoleCastApp {
                 let st = self.console_state(i);
                 let (status, dot) = Self::state_text(&st);
                 let sel = i == self.cfg.selected;
+                let card = egui::Id::unique(("lb-console", i));
+                if !busy && !sel && self.renaming.is_none() && card_clicked(ui, card) {
+                    act = Some(Act::Select(i));
+                }
                 let resp = egui::Frame::new()
                     .fill(if sel { RAISED } else { PANEL })
                     .stroke(Stroke::new(1.0, if sel { FIELD_BORDER } else { BORDER }))
@@ -3331,6 +3550,7 @@ impl ConsoleCastApp {
                     .inner_margin(egui::Margin::symmetric(16, 14))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        ui.style_mut().interaction.selectable_labels = false; // clicks go to the card
                         if self.confirm_remove == Some(i) {
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
@@ -3417,9 +3637,7 @@ impl ConsoleCastApp {
                         });
                     })
                     .response;
-                if act.is_none() && !busy && !sel && self.renaming.is_none() && ui.interact(resp.rect, egui::Id::unique(("lb-console", i)), Sense::click()).clicked() {
-                    act = Some(Act::Select(i));
-                }
+                card_placed(ui, card, resp.rect);
                 ui.add_space(8.0);
             }
 
@@ -3556,7 +3774,7 @@ impl ConsoleCastApp {
         let steps = [
             ("PlayStation sign-in", if have_id { "Account ID saved" } else { "Sign in on Sony's page" }, if have_id && step != 1 { 0 } else if step == 1 { 1 } else { 2 }),
             ("Link your console", "IP address and pairing code", if paired && step != 2 { 0 } else if step == 2 { 1 } else { 2 }),
-            ("Stream keys", "Add them under Destinations", 2),
+            ("Stream keys", "Add them under Platforms", 2),
         ];
         let mut clicked_step = None;
         ui.horizontal_top(|ui| {
@@ -4067,6 +4285,66 @@ fn check_row(ui: &mut egui::Ui, c: Check, text: &str) {
     });
 }
 
+/// One "Get started" step; true when its button is clicked.
+fn guide_row(ui: &mut egui::Ui, n: usize, title: &str, sub: &str, state: RowState, button: Option<&str>) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(56.0);
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+        let p = ui.painter();
+        match state {
+            RowState::Done => {
+                p.rect_filled(r, 10.0, OK_BG);
+                check_icon(p, r.center(), OK_GREEN, 6.0, 2.2);
+            }
+            RowState::Next => {
+                p.rect_filled(r, 10.0, ACCENT);
+                p.text(r.center(), Align2::CENTER_CENTER, n.to_string(), heading(14.0), BG);
+            }
+            RowState::Later => {
+                p.rect_stroke(r, 10.0, Stroke::new(1.0, FIELD_BORDER), StrokeKind::Inside);
+                p.text(r.center(), Align2::CENTER_CENTER, n.to_string(), heading(14.0), MUTED);
+            }
+        }
+        ui.add_space(4.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(b) = button {
+                clicked = if state == RowState::Next { filled_pill(ui, b) } else { pill_button(ui, b) }.clicked();
+                ui.add_space(8.0);
+            }
+            // One label, so it is centred next to the number.
+            let mut text = egui::text::LayoutJob::default();
+            let part = |size: f32, color| egui::TextFormat { font_id: FontId::proportional(size), color, ..Default::default() };
+            text.append(title, 0.0, part(14.5, if state == RowState::Done { LABEL } else { TEXT }));
+            text.append("\n", 0.0, part(12.0, MUTED));
+            text.append(sub, 0.0, part(12.0, MUTED));
+            text.wrap.max_width = ui.available_width();
+            let size = Vec2::new(ui.available_width(), 56.0);
+            let g = ui.painter().layout_job(text);
+            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().galley(Pos2::new(r.left(), r.center().y - g.size().y / 2.0), g, TEXT);
+        });
+    });
+    clicked
+}
+
+/// Whether the card `id` was clicked, outside its own buttons. Called before
+/// the card is drawn, so its buttons lie on top and get their own clicks;
+/// `card_placed` tells where the card is.
+fn card_clicked(ui: &egui::Ui, id: egui::Id) -> bool {
+    let rect = ui.data(|d| d.get_temp::<Rect>(id));
+    rect.is_some_and(|r| ui.interact(r, id, Sense::click()).clicked())
+}
+
+fn card_placed(ui: &egui::Ui, id: egui::Id, rect: Rect) {
+    ui.data_mut(|d| d.insert_temp(id, rect));
+}
+
+/// `pill_button` for the thing to press next.
+fn filled_pill(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(text).size(13.0).strong().color(BG)).fill(ACCENT).corner_radius(255).min_size(Vec2::new(0.0, 36.0)))
+}
+
 fn path_chip(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, FIELD_BORDER)).corner_radius(255).inner_margin(egui::Margin::symmetric(12, 7)).show(ui, |ui| {
         ui.label(RichText::new(text).size(13.0).color(TEXT));
@@ -4230,11 +4508,6 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
             p.rect_stroke(body, 2.5, s, StrokeKind::Middle);
             p.add(egui::Shape::closed_line(vec![c + Vec2::new(4.0, -1.5), c + Vec2::new(9.0, -4.5), c + Vec2::new(9.0, 4.5), c + Vec2::new(4.0, 1.5)], s));
         }
-        Icon::Log => {
-            for (dy, w) in [(-5.0, 16.0), (0.0, 10.0), (5.0, 13.0)] {
-                p.line_segment([c + Vec2::new(-8.0, dy), c + Vec2::new(-8.0 + w, dy)], s);
-            }
-        }
         Icon::Layers => {
             let top = c + Vec2::new(0.0, -2.5);
             p.add(egui::Shape::closed_line(vec![top + Vec2::new(-9.0, 0.0), top + Vec2::new(0.0, -5.0), top + Vec2::new(9.0, 0.0), top + Vec2::new(0.0, 5.0)], s));
@@ -4249,11 +4522,6 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
                 p.line_segment([c + d * 6.5, c + d * 9.5], Stroke::new(2.4, color));
             }
             p.circle_stroke(c, 7.0, s);
-        }
-        Icon::Chart => {
-            for (x, h) in [(-6.0f32, 6.0f32), (0.0, 14.0), (6.0, 10.0)] {
-                p.line_segment([c + Vec2::new(x, 8.0), c + Vec2::new(x, 8.0 - h)], Stroke::new(3.0, color));
-            }
         }
     }
 }
@@ -4331,7 +4599,7 @@ fn friendly_live_error(platform: Platform, ffmpeg_lines: &str) -> String {
             Platform::Facebook => "Facebook refused the stream key. Copy a fresh key from Facebook → Live Producer → Streaming software \
                  (keys change for each live video unless you turn on \"Use persistent stream key\")."
                 .to_string(),
-            _ => format!("{name} refused the stream key. Copy it again from {name} and paste it in Destinations."),
+            _ => format!("{name} refused the stream key. Copy it again from {name} and paste it in Platforms."),
         }
     } else if l.contains("error opening output") || l.contains("connection reset") || l.contains("i/o error") {
         format!("Couldn't keep a connection to {name}'s live server. Check your internet connection and that the stream key is current, then try again.")
@@ -4633,7 +4901,14 @@ impl ConsoleCastApp {
         } else {
             DIM
         };
-        self.header(ui, "Camera & mic", "Put yourself on the stream, framed your way", |ui| status_pill(ui, &status, dot, PANEL));
+        let mut back = false;
+        self.header(ui, "Camera & mic", "Put yourself on the stream, framed your way", |ui| {
+            back = self.guide_back(ui, cam || self.cfg.mic.enabled);
+            status_pill(ui, &status, dot, PANEL);
+        });
+        if back {
+            self.screen = Screen::Main;
+        }
         ui.add_space(20.0);
 
         // PNG frames dropped on the window.
@@ -5953,6 +6228,24 @@ impl ConsoleCastApp {
         }
     }
 
+    /// Stats, the log and "Get started".
+    fn help_settings(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Help", "How the stream is doing, what happened, and the first steps again.");
+        ui.horizontal_wrapped(|ui| {
+            if pill_button(ui, "Stats").on_hover_text("CPU use, frame rates, bitrates and dropped frames").clicked() {
+                self.show_stats = !self.show_stats;
+            }
+            if pill_button(ui, "Log").on_hover_text("Everything ConsoleCast did since it opened").clicked() {
+                self.show_log = !self.show_log;
+            }
+            if pill_button(ui, "Get started").on_hover_text("Show the first steps on the Stream screen").clicked() {
+                self.cfg.guide = Some(true);
+                self.save();
+                self.screen = Screen::Main;
+            }
+        });
+    }
+
     fn settings_screen(&mut self, ui: &mut egui::Ui) {
         let profile = if self.cfg.profile.is_empty() { String::new() } else { format!("Profile: {}", self.cfg.profile) };
         self.header(ui, "Settings", "Profiles, recording, replays, encoding and hotkeys", |ui| {
@@ -5999,6 +6292,10 @@ impl ConsoleCastApp {
                             ui.add_space(10.0);
                             self.recording_settings(ui);
                         } else {
+                            self.help_settings(ui);
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(10.0);
                             self.hotkey_settings(ui);
                             ui.add_space(16.0);
                             ui.separator();
@@ -6017,7 +6314,7 @@ impl ConsoleCastApp {
     fn chat_status_text(&self) -> (String, Color32) {
         use crate::chat::Status;
         if !self.cfg.chat.on || self.cfg.chat.twitch.trim().is_empty() {
-            return ("Chat is off. Turn it on under Chat and alerts.".into(), DIM);
+            return ("Chat is off. Turn it on under Chat & alerts.".into(), DIM);
         }
         match &*self.chat_feed.status.lock().unwrap() {
             Status::Joined => (format!("Reading twitch.tv/{}", crate::chat::clean_channel(&self.cfg.chat.twitch)), OK_GREEN),
@@ -6031,7 +6328,7 @@ impl ConsoleCastApp {
         if !self.cfg.chat.on {
             status = "Chat is off".into();
         }
-        self.header(ui, "Chat and alerts", "Your Twitch chat here and on stream, and alerts for subs, gifts, raids and bits", |ui| status_pill(ui, &status, color, PANEL));
+        self.header(ui, "Chat & alerts", "Your Twitch chat here and on stream, and alerts for subs, gifts, raids and bits", |ui| status_pill(ui, &status, color, PANEL));
         ui.add_space(20.0);
         let avail = ui.available_rect_before_wrap();
         let left = Rect::from_min_max(avail.min, Pos2::new(avail.right() - ASIDE_W - 20.0, avail.bottom()));
@@ -6756,6 +7053,18 @@ impl ConsoleCastApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_step_leads_to_live() {
+        // A new user, whatever they did first.
+        assert_eq!(step_after(false, false, false), Step::SetUp);
+        assert_eq!(step_after(false, false, true), Step::SetUp);
+        assert_eq!(step_after(true, false, false), Step::Start);
+        assert_eq!(step_after(true, true, false), Step::Platform);
+        assert_eq!(step_after(true, true, true), Step::GoLive);
+        // Connected already: setup changed since doesn't matter.
+        assert_eq!(step_after(false, true, true), Step::GoLive);
+    }
 
     #[test]
     fn stream_key_is_hidden_and_errors_are_friendly() {
