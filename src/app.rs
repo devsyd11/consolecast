@@ -555,6 +555,8 @@ pub struct ConsoleCastApp {
     videos: crate::media::Videos,
     files: Arc<crate::media::Bank>,
     board: crate::media::Board,
+    /// The scene viewers see (a stinger changes it part way through).
+    air_scene: u64,
     jukebox: crate::media::Jukebox,
     /// Chat messages and alerts, from `chat`.
     chat_feed: Arc<crate::chat::Feed>,
@@ -692,6 +694,7 @@ impl ConsoleCastApp {
             videos,
             files,
             board: Default::default(),
+            air_scene: 0,
             jukebox: Default::default(),
             chat_feed,
             chat: None,
@@ -914,7 +917,7 @@ impl ConsoleCastApp {
         } else {
             crate::overlays::LAYER_FPS
         };
-        self.cfg.scenes.iter().any(|s| s.has_layer()).then(|| self.overlays.layer(fps))
+        self.cfg.has_layer().then(|| self.overlays.layer(fps))
     }
 
     /// The scene being changed on the Scenes screen.
@@ -1216,7 +1219,7 @@ impl ConsoleCastApp {
         }
         self.stop_outputs();
         self.live_cam = self.cfg.camera.enabled;
-        self.live_gfx = self.cfg.scenes.iter().any(|s| s.has_layer());
+        self.live_gfx = self.cfg.has_layer();
         let mut started = Vec::new();
         let mut failed = Vec::new();
         for dest in chosen {
@@ -1665,7 +1668,19 @@ impl ConsoleCastApp {
             }
         }
         let over = self.cfg.scene_transition().time();
-        self.overlays.show(self.cfg.program(), self.cfg.overlays_hidden, self.ffmpeg.as_deref(), self.cfg.scene_transition());
+        let sting = self.overlays.show(self.cfg.program(), self.cfg.overlays_hidden, self.ffmpeg.as_deref(), self.cfg.scene_transition());
+        if let (Some(k), Some(ff)) = (sting, &self.ffmpeg) {
+            self.videos.sting(ff, &self.files, k, self.cfg.scene_transition());
+        }
+        // Until a stinger covers the change, the scene before it is still on.
+        let stinging = self.overlays.stinging();
+        if stinging != Some(false) || !self.cfg.scenes.iter().any(|s| s.id == self.air_scene) {
+            self.air_scene = self.cfg.scene;
+        }
+        if stinging.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        let air_scene = self.air_scene;
         if self.editing_other() && self.screen == Screen::Overlays {
             let ei = self.edit_index();
             let (frames, videos, feed) = (self.pages.frames(), self.videos.frames(), self.chat_feed.clone());
@@ -1694,7 +1709,7 @@ impl ConsoleCastApp {
             .scenes
             .iter()
             .flat_map(|sc| {
-                let on_air = sc.id == self.cfg.scene && !hidden;
+                let on_air = sc.id == air_scene && !hidden;
                 let shown = on_air || looking == Some(sc.id) && !hidden;
                 sc.overlays.iter().filter(|o| o.kind == OverlayKind::Video && o.visible && !o.path.is_empty()).map(move |o| {
                     let h = (o.size.clamp(0.02, 1.0) * 1080.0).round() as u32;
@@ -1753,9 +1768,11 @@ impl ConsoleCastApp {
 
         // Webcam and mic follow the settings; the framed webcam → texture.
         // The scene on the stream can hide the camera and mute the game.
-        let program = self.cfg.program();
+        // The camera is drawn above the scene, so it makes way for a stinger.
+        let program = self.cfg.scenes.iter().find(|s| s.id == self.air_scene).unwrap_or(self.cfg.program());
         let over = self.cfg.scene_transition().time();
-        self.studio.cam_shown.to(program.camera as u8 as f32, over);
+        let camera = program.camera && self.overlays.stinging().is_none();
+        self.studio.cam_shown.to(camera as u8 as f32, over);
         self.hub.mic.scene_gain.to(program.game_audio as u8 as f32, over);
         self.studio.sync(self.ffmpeg.as_ref(), &self.cfg.camera, &self.cfg.mic, &self.cfg.audio_sources);
         let shows_cam = self.cfg.camera.enabled && matches!(self.screen, Screen::Main | Screen::Studio);
@@ -4475,7 +4492,27 @@ fn transition_row(ui: &mut egui::Ui, t: &mut Transition, w: f32) -> bool {
             t.kind = TransitionKind::ALL[i];
             changed = true;
         }
-        if t.kind != TransitionKind::Cut {
+        if t.kind == TransitionKind::Stinger {
+            ui.horizontal(|ui| {
+                path_chip(ui, &Some(crate::media::file_name(&t.path)).filter(|n| !n.is_empty()).unwrap_or_else(|| "No video yet".into()));
+                if link_button(ui, "Choose…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Video", &crate::media::VIDEO_FILES).set_title("Choose a stinger video").pick_file() {
+                        t.path = p.to_string_lossy().into_owned();
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Scene changes at").size(12.0).color(LABEL));
+                let mut s = t.cut_ms as f32 / 1000.0;
+                if ui.add(egui::DragValue::new(&mut s).range(0.0..=10.0).speed(0.02).max_decimals(2).suffix(" s")).changed() {
+                    t.cut_ms = (s * 1000.0).round() as u32;
+                    changed = true;
+                }
+            });
+            changed |= volume_row(ui, &mut t.volume);
+            ui.label(RichText::new("A see-through video that plays over the change. Pick the moment it covers the whole picture; the camera steps aside meanwhile.").size(12.0).color(DIM));
+        } else if t.kind != TransitionKind::Cut {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Takes").size(12.0).color(LABEL));
                 let mut s = t.ms as f32 / 1000.0;

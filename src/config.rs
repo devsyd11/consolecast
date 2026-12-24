@@ -708,6 +708,11 @@ impl Config {
         self.program().transition.as_ref().unwrap_or(&self.transition)
     }
 
+    /// Some scene puts something on the layer, or a scene change does.
+    pub fn has_layer(&self) -> bool {
+        self.scenes.iter().any(|s| s.has_layer() || s.transition.as_ref().unwrap_or(&self.transition).stings())
+    }
+
     /// Some scene change moves, or a scene has a video (streams then take
     /// the layer smoothly).
     pub fn is_smooth(&self) -> bool {

@@ -6,7 +6,7 @@
 //! second, or more often when something in it moves.
 
 use crate::config::{Cover, OverlayItem, OverlayKind, Scene};
-use crate::browser::Frames;
+use crate::browser::{Frames, Key};
 use crate::chat::{ChatEvent, EventKind, Feed};
 use crate::streamer::{Layer, Sprite, SpriteSlot};
 use crate::media::VideoFrames;
@@ -62,6 +62,8 @@ struct Wanted {
     ffmpeg: Option<PathBuf>,
     /// How this scene came in.
     trans: Transition,
+    /// The number of the stinger it comes in with.
+    sting: u64,
 }
 
 pub struct Overlays {
@@ -74,20 +76,42 @@ pub struct Overlays {
     last: Option<(Vec<OverlayItem>, bool, Backdrop)>,
     scene: u64,
     trans: Transition,
+    /// Stingers so far, and how the last one is doing: its number × 4, plus 1
+    /// before the scene changes underneath, 2 after (0 = none on).
+    stings: u64,
+    stinger: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// A scene change going on.
+struct Change {
+    from: Arc<Vec<u8>>,
+    since: Instant,
+    how: Transition,
+    /// A stinger: its number, when its first picture came, and what was
+    /// shown last (its picture, and whether the scene had changed).
+    sting: u64,
+    began: Option<Instant>,
+    last: Option<(usize, bool)>,
+}
+
+/// Where a stinger's pictures are kept (no scene has this id).
+fn sting_key(n: u64) -> Key {
+    (u64::MAX, n)
 }
 
 impl Overlays {
     pub fn start(ctx: egui::Context, pages: Frames, videos: VideoFrames, chat: Arc<Feed>) -> Overlays {
         let sprite: SpriteSlot = Arc::new(Mutex::new(Sprite::default()));
         let boxes: Boxes = Arc::new(Mutex::new(Vec::new()));
-        let wanted = Arc::new(Mutex::new(Wanted { scene: 0, items: Vec::new(), hidden: false, back: Backdrop::None, ffmpeg: None, trans: Transition::default() }));
+        let wanted = Arc::new(Mutex::new(Wanted { scene: 0, items: Vec::new(), hidden: false, back: Backdrop::None, ffmpeg: None, trans: Transition::default(), sting: 0 }));
+        let stinger = Arc::new(AtomicU64::new(0));
         let version = Arc::new(AtomicU64::new(0));
         let popped = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let popped = popped.clone();
+            let (popped, stinger) = (popped.clone(), stinger.clone());
             let (sprite, boxes, wanted, version, stop) = (sprite.clone(), boxes.clone(), wanted.clone(), version.clone(), stop.clone());
             std::thread::spawn(move || {
                 let mut cache = Cache::default();
@@ -98,13 +122,15 @@ impl Overlays {
                 // the picture it started from, since when, and how.
                 let mut drawn_scene = 0;
                 let mut cur = Arc::new(Vec::new());
-                let mut change: Option<(Arc<Vec<u8>>, Instant, Transition)> = None;
+                let mut change: Option<Change> = None;
+                // What was shown last, without a stinger over it.
+                let mut base = Arc::new(Vec::new());
                 while !stop.load(Ordering::Relaxed) {
                     let began = Instant::now();
                     let g = version.load(Ordering::Relaxed);
-                    let (scene, items, hidden, back, ffmpeg, trans) = {
+                    let (scene, items, hidden, back, ffmpeg, trans, sting) = {
                         let w = wanted.lock().unwrap();
-                        (w.scene, w.items.clone(), w.hidden, w.back.clone(), w.ffmpeg.clone(), w.trans.clone())
+                        (w.scene, w.items.clone(), w.hidden, w.back.clone(), w.ffmpeg.clone(), w.trans.clone(), w.sting)
                     };
                     let clock = if items.iter().any(|i| i.visible && i.kind == OverlayKind::Clock) { clock_key() } else { String::new() };
                     let shows = |k: OverlayKind| !hidden && items.iter().any(|i| i.visible && i.kind == k);
@@ -143,28 +169,67 @@ impl Overlays {
                         if scene != drawn_scene {
                             // Starts from what viewers see now, even half way
                             // through another change.
-                            let from = sprite.lock().unwrap().rgba.clone();
-                            change = (drawn_scene != 0 && trans.kind != TransitionKind::Cut && from.len() == cur.len())
-                                .then(|| (from, Instant::now(), trans));
+                            let moves = trans.stings() || !matches!(trans.kind, TransitionKind::Cut | TransitionKind::Stinger);
+                            change = (drawn_scene != 0 && moves && base.len() == cur.len())
+                                .then(|| Change { from: base.clone(), since: Instant::now(), how: trans, sting, began: None, last: None });
+                            if change.is_none() {
+                                let _ = stinger.compare_exchange(sting * 4 + 1, 0, Ordering::Relaxed, Ordering::Relaxed);
+                            }
                             drawn_scene = scene;
                         }
                     }
-                    if redraw || change.is_some() {
+                    let stinging = change.as_ref().is_some_and(|c| c.how.stings());
+                    let mut fresh = redraw || change.is_some();
+                    if fresh {
                         let mut pic = cur.clone();
-                        if let Some((from, since, how)) = &change {
-                            let t = since.elapsed().as_secs_f32() / how.time().as_secs_f32();
-                            if t < 1.0 {
-                                pic = Arc::new(blend(from, &cur, CANVAS.0 as usize, how.kind, t));
-                            } else {
-                                change = None;
+                        let mut over = None;
+                        let mut done = false;
+                        if let Some(c) = change.as_mut().filter(|_| stinging) {
+                            let k = sting_key(c.sting);
+                            over = videos.get(k);
+                            if over.is_some() {
+                                c.began.get_or_insert_with(Instant::now);
                             }
+                            // Until it starts (or if it can't), and to its end.
+                            done = over.is_none() && (c.began.is_some() || videos.failed(k) || c.since.elapsed() > Duration::from_secs(3));
+                            let cut = done || c.began.is_some_and(|t| t.elapsed() >= Duration::from_millis(c.how.cut_ms as u64));
+                            if !cut {
+                                pic = c.from.clone();
+                            }
+                            let _ = stinger.compare_exchange(c.sting * 4 + 1, c.sting * 4 + 1 + cut as u64, Ordering::Relaxed, Ordering::Relaxed);
+                            let now = (over.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize), cut);
+                            fresh = redraw || c.last != Some(now);
+                            c.last = Some(now);
+                            if done {
+                                let _ = stinger.compare_exchange(c.sting * 4 + 2, 0, Ordering::Relaxed, Ordering::Relaxed);
+                            }
+                        } else if let Some(c) = &change {
+                            let t = c.since.elapsed().as_secs_f32() / c.how.time().as_secs_f32();
+                            done = t >= 1.0;
+                            if !done {
+                                pic = Arc::new(blend(&c.from, &cur, CANVAS.0 as usize, c.how.kind, t));
+                            }
+                        }
+                        if done {
+                            change = None;
+                        }
+                        base = pic.clone();
+                        if let Some(i) = over.filter(|_| fresh) {
+                            let (x, y) = ((CANVAS.0 as i32 - i.w as i32) / 2, (CANVAS.1 as i32 - i.h as i32) / 2);
+                            blit(Arc::<Vec<u8>>::make_mut(&mut pic).as_mut_slice(), &i, x, y);
+                        }
+                        if !fresh {
+                            std::thread::sleep(Duration::from_millis(4));
+                            continue;
                         }
                         let mut s = sprite.lock().unwrap();
                         *s = Sprite { seq: s.seq + 1, w: CANVAS.0, h: CANVAS.1, rgba: pic };
                         drop(s);
                         ctx.request_repaint();
                     }
-                    let pause = if change.is_some() {
+                    let pause = if stinging {
+                        Duration::from_millis(4)
+                    } else if change.is_some() {
                         Duration::from_millis(33).saturating_sub(began.elapsed())
                     } else if shows(OverlayKind::Video) {
                         Duration::from_millis(4)
@@ -173,19 +238,35 @@ impl Overlays {
                 }
             })
         };
-        Overlays { sprite, boxes, popped, wanted, version, last: None, scene: 0, trans: Transition::default(), stop, thread: Some(thread) }
+        Overlays { stings: 0, stinger, sprite, boxes, popped, wanted, version, last: None, scene: 0, trans: Transition::default(), stop, thread: Some(thread) }
     }
 
     /// Follows the settings (cheap when nothing changed).
     /// Draws a scene: its cover, then its overlays (unless `hidden`).
     /// A different scene than last time comes in with `trans`.
-    pub fn show(&mut self, scene: &Scene, hidden: bool, ffmpeg: Option<&Path>, trans: &Transition) {
+    /// With a stinger, returns the key its video is to be played under.
+    pub fn show(&mut self, scene: &Scene, hidden: bool, ffmpeg: Option<&Path>, trans: &Transition) -> Option<Key> {
+        let mut sting = None;
         if self.scene != scene.id {
+            if trans.stings() && self.scene != 0 {
+                self.stings += 1;
+                sting = Some(sting_key(self.stings));
+            }
+            self.stinger.store(if sting.is_some() { self.stings * 4 + 1 } else { 0 }, Ordering::Relaxed);
             self.scene = scene.id;
             self.trans = trans.clone();
             self.last = None;
         }
         self.set(&scene.overlays, hidden, &Backdrop::of(scene), ffmpeg);
+        sting
+    }
+
+    /// A stinger is playing: Some(whether the scene has changed under it).
+    pub fn stinging(&self) -> Option<bool> {
+        match self.stinger.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n % 4 == 2),
+        }
     }
 
     pub fn set(&mut self, items: &[OverlayItem], hidden: bool, back: &Backdrop, ffmpeg: Option<&Path>) {
@@ -193,7 +274,7 @@ impl Overlays {
             return;
         }
         self.last = Some((items.to_vec(), hidden, back.clone()));
-        *self.wanted.lock().unwrap() = Wanted { scene: self.scene, items: items.to_vec(), hidden, back: back.clone(), ffmpeg: ffmpeg.map(Path::to_path_buf), trans: self.trans.clone() };
+        *self.wanted.lock().unwrap() = Wanted { scene: self.scene, items: items.to_vec(), hidden, back: back.clone(), ffmpeg: ffmpeg.map(Path::to_path_buf), trans: self.trans.clone(), sting: self.stings };
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -781,7 +862,7 @@ mod tests {
         use crate::transition::{Transition, TransitionKind};
         let mut o = Overlays::start(egui::Context::default(), crate::browser::Pool::default().frames(), VideoFrames::default(), Arc::new(Feed::default()));
         let sc = |id, c| Scene { id, cover: Cover::Color, cover_color: c, ..Default::default() };
-        let fade = Transition { kind: TransitionKind::Fade, ms: 500 };
+        let fade = Transition { kind: TransitionKind::Fade, ms: 500, ..Default::default() };
         let red = |o: &Overlays| o.sprite.lock().unwrap().rgba.first().copied();
         o.show(&sc(1, [200, 0, 0]), false, None, &fade);
         let t0 = Instant::now();
@@ -803,6 +884,63 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[0] > w[1]) && seen.len() >= 5, "{seen:?}");
         assert!(t0.elapsed() > Duration::from_millis(450));
         assert_eq!(&o.sprite.lock().unwrap().rgba[..4], [0, 0, 200, 255]);
+    }
+
+    /// A stinger covers the change: the old scene under it until its cut
+    /// point, then the new one; a missing file is a plain cut.
+    #[test]
+    #[ignore]
+    fn stinger_covers_the_change() {
+        use crate::media::{Bank, Videos};
+        let ff = crate::streamer::find_ffmpeg("").expect("ffmpeg");
+        let path = std::env::temp_dir().join(format!("consolecast-sting-{}.webm", std::process::id()));
+        // Green, only on the right half; 1 s long.
+        let ok = crate::capture::command(&ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=0x00ff00:s=640x360:r=30:d=1,format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='if(lt(X,320),0,255)'"])
+            .args(["-f", "lavfi", "-i", "sine=800:d=1", "-c:v", "libvpx-vp9", "-b:v", "1M", "-c:a", "libopus"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let (mut vs, bank) = (Videos::default(), Bank::new());
+        let mut o = Overlays::start(egui::Context::default(), crate::browser::Pool::default().frames(), vs.frames(), Arc::new(Feed::default()));
+        let sc = |id, c| Scene { id, cover: Cover::Color, cover_color: c, ..Default::default() };
+        let mut t = Transition { kind: TransitionKind::Stinger, path: path.to_string_lossy().into_owned(), cut_ms: 400, ..Default::default() };
+        assert!(o.show(&sc(1, [200, 0, 0]), false, None, &t).is_none(), "the first scene just appears");
+        std::thread::sleep(Duration::from_millis(300));
+        let look = |o: &Overlays| {
+            let s = o.sprite.lock().unwrap();
+            let px = |x: usize| [s.rgba[(540 * 1920 + x) * 4], s.rgba[(540 * 1920 + x) * 4 + 1], s.rgba[(540 * 1920 + x) * 4 + 2]];
+            let name = |p: [u8; 3]| if p[1] > 150 && p[0] < 100 { 'G' } else if p[0] > 150 { 'R' } else if p[2] > 150 { 'B' } else { '?' };
+            format!("{}{}", name(px(100)), name(px(1800)))
+        };
+        let mut run = |o: &mut Overlays, scene: &Scene, t: &Transition| {
+            let k = o.show(scene, false, None, t).unwrap();
+            vs.sting(&ff, &bank, k, t);
+            assert_eq!(o.stinging(), Some(false));
+            let (t0, mut seen) = (Instant::now(), Vec::<(String, u128)>::new());
+            while o.stinging().is_some() {
+                assert!(t0.elapsed() < Duration::from_secs(4), "{seen:?}");
+                let l = look(o);
+                if seen.last().is_none_or(|(s, _)| *s != l) {
+                    seen.push((l, t0.elapsed().as_millis()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            seen.push((look(o), t0.elapsed().as_millis()));
+            eprintln!("{seen:?}");
+            seen
+        };
+        let s = run(&mut o, &sc(2, [0, 0, 200]), &t);
+        let mut names: Vec<&str> = s.iter().map(|x| x.0.as_str()).collect();
+        names.dedup();
+        assert_eq!(names, ["RR", "RG", "BG", "BB"]);
+        assert!((330..=480).contains(&(s[2].1 - s[1].1)), "changes at its cut point");
+        t.path = "C:/nope.webm".into();
+        let s = run(&mut o, &sc(3, [200, 0, 0]), &t);
+        assert!(s.last().unwrap().0 == "RR" && s.last().unwrap().1 < 500);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

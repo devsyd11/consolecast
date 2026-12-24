@@ -5,7 +5,7 @@
 use crate::browser::Key;
 use crate::capture::{command, last_lines};
 use crate::overlays::Img;
-use crate::transition::Glide;
+use crate::transition::{Glide, Transition};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
@@ -558,6 +558,10 @@ impl VideoFrames {
     pub fn shape(&self, k: Key) -> f32 {
         self.0.shapes.lock().unwrap().get(&k).copied().unwrap_or(16.0 / 9.0)
     }
+    /// It couldn't be played.
+    pub fn failed(&self, k: Key) -> bool {
+        self.0.errors.lock().unwrap().contains_key(&k)
+    }
     pub fn version(&self) -> u64 {
         self.0.version.load(Ordering::Relaxed)
     }
@@ -595,11 +599,24 @@ impl Drop for Player {
 pub struct Videos {
     shared: Arc<Shared>,
     players: HashMap<Key, Player>,
+    /// The last scene change's video.
+    sting: Option<(Key, Player)>,
 }
 
 impl Videos {
     pub fn frames(&self) -> VideoFrames {
         VideoFrames(self.shared.clone())
+    }
+
+    /// Plays a scene change's video, once.
+    pub fn sting(&mut self, ffmpeg: &Path, bank: &Arc<Bank>, k: Key, t: &Transition) {
+        if let Some((old, p)) = self.sting.take() {
+            drop(p);
+            self.clear(old);
+            self.shared.shapes.lock().unwrap().remove(&old);
+        }
+        let v = Video { path: t.path.clone(), h: 1080, end: VideoEnd::Hide, restart: true, volume: t.volume, on_air: true, shown: true };
+        self.sting = Some((k, self.start(ffmpeg, bank, k, &v)));
     }
 
     pub fn error(&self, k: Key) -> Option<String> {

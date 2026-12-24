@@ -15,16 +15,19 @@ pub enum TransitionKind {
     Slide,
     /// The new scene is uncovered from left to right.
     Wipe,
+    /// A video plays over the change (see `Overlays::show`).
+    Stinger,
 }
 
 impl TransitionKind {
-    pub const ALL: [TransitionKind; 4] = [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::Slide, TransitionKind::Wipe];
+    pub const ALL: [TransitionKind; 5] = [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::Slide, TransitionKind::Wipe, TransitionKind::Stinger];
     pub fn label(self) -> &'static str {
         match self {
             TransitionKind::Cut => "Cut",
             TransitionKind::Fade => "Fade",
             TransitionKind::Slide => "Slide",
             TransitionKind::Wipe => "Wipe",
+            TransitionKind::Stinger => "Stinger",
         }
     }
 }
@@ -34,19 +37,31 @@ impl TransitionKind {
 pub struct Transition {
     pub kind: TransitionKind,
     pub ms: u32,
+    /// Stinger: its video, when in it the scene changes underneath, and how
+    /// loud it is.
+    pub path: String,
+    pub cut_ms: u32,
+    pub volume: f32,
 }
 
 impl Default for Transition {
     fn default() -> Self {
-        Transition { kind: TransitionKind::Cut, ms: 300 }
+        Transition { kind: TransitionKind::Cut, ms: 300, path: String::new(), cut_ms: 500, volume: 1.0 }
     }
 }
 
 impl Transition {
-    /// How long it takes (nothing for a cut).
+    /// Plays a video (a stinger without one is a cut).
+    pub fn stings(&self) -> bool {
+        self.kind == TransitionKind::Stinger && !self.path.is_empty()
+    }
+
+    /// How long it takes (nothing for a cut; for a stinger, how fast the
+    /// camera and sounds follow).
     pub fn time(&self) -> Duration {
         match self.kind {
             TransitionKind::Cut => Duration::ZERO,
+            TransitionKind::Stinger => Duration::from_millis(200),
             _ => Duration::from_millis(self.ms.clamp(50, 5000) as u64),
         }
     }

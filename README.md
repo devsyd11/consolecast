@@ -166,7 +166,8 @@ delete your own. Each scene has:
 - What's behind them: the game, or a colour or picture that hides it.
 - Whether the camera shows and whether viewers hear the game.
 - An optional hotkey that switches to it from any app.
-- How it comes in: a cut, fade, slide or wipe, and how long that takes. Set one
+- How it comes in: a cut, fade, slide, wipe or stinger (a video that plays over
+  the change), and how long that takes. Set one
   for all scenes, or give a scene its own. The camera and the game's sound fade
   along with it.
 
