@@ -1,6 +1,7 @@
 //! Settings saved in ConsoleCast/config.json under the OS config folder:
 //! %APPDATA% on Windows, ~/Library/Application Support on macOS.
 
+use crate::media::VideoEnd;
 use crate::transition::{Transition, TransitionKind};
 use crate::chiaki::Pairing;
 use anyhow::{anyhow, Context, Result};
@@ -495,6 +496,8 @@ pub enum OverlayKind {
     Chat,
     /// Subs, gifts, raids and bits from Twitch, one after another.
     Alert,
+    /// A video file, with its sound (see `media`).
+    Video,
 }
 
 /// One picture, line of text or clock over the game. Positions and sizes
@@ -531,6 +534,11 @@ pub struct OverlayItem {
     pub fade_secs: u32,
     /// Alert: seconds each one shows.
     pub alert_secs: u32,
+    /// Video (its file is `path`): 0..2, what it does at its end, and
+    /// whether it starts over when its scene shows.
+    pub volume: f32,
+    pub at_end: VideoEnd,
+    pub restart: bool,
 }
 
 impl Default for OverlayItem {
@@ -555,6 +563,9 @@ impl Default for OverlayItem {
             chat_lines: 8,
             fade_secs: 0,
             alert_secs: 6,
+            volume: 1.0,
+            at_end: VideoEnd::Loop,
+            restart: true,
         }
     }
 }
@@ -568,6 +579,7 @@ impl OverlayItem {
             OverlayKind::Image => Path::new(&self.path).file_name().and_then(|n| n.to_str()).unwrap_or("Picture").to_string(),
             OverlayKind::Chat => "Chat".into(),
             OverlayKind::Alert => "Alerts".into(),
+            OverlayKind::Video => Some(crate::media::file_name(&self.path)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Video".into()),
             OverlayKind::Browser => {
                 let u = self.url.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
                 if u.is_empty() { "Web page".into() } else { u.chars().take(28).collect() }
@@ -693,9 +705,11 @@ impl Config {
         self.program().transition.as_ref().unwrap_or(&self.transition)
     }
 
-    /// Some scene change moves (streams then take the layer smoothly).
-    pub fn has_transition(&self) -> bool {
-        self.scenes.len() > 1 && self.scenes.iter().any(|s| s.transition.as_ref().unwrap_or(&self.transition).kind != TransitionKind::Cut)
+    /// Some scene change moves, or a scene has a video (streams then take
+    /// the layer smoothly).
+    pub fn is_smooth(&self) -> bool {
+        self.scenes.iter().any(|s| s.overlays.iter().any(|o| o.kind == OverlayKind::Video))
+            || self.scenes.len() > 1 && self.scenes.iter().any(|s| s.transition.as_ref().unwrap_or(&self.transition).kind != TransitionKind::Cut)
     }
 }
 

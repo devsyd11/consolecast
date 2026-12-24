@@ -5,13 +5,14 @@
 //! camera window; the microphone as 48 kHz stereo PCM, which is mixed into
 //! the console's game audio (`MicBus::mix`) before it goes to each platform.
 
+use crate::media::Bank;
 use crate::transition::Glide;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 #[cfg(windows)]
@@ -20,7 +21,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The id of the built-in test picture (for trying frames without a webcam).
 pub const TEST_CAMERA: &str = "lavfi:testsrc2";
 
-fn command(ffmpeg: &Path) -> Command {
+pub fn command(ffmpeg: &Path) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(ffmpeg);
     #[cfg(windows)]
@@ -231,7 +232,7 @@ impl Drop for Camera {
     }
 }
 
-fn last_lines(stderr: impl Read) -> String {
+pub fn last_lines(stderr: impl Read) -> String {
     let mut lines: VecDeque<String> = VecDeque::new();
     for l in BufReader::new(stderr).lines().map_while(Result::ok) {
         if !l.trim().is_empty() {
@@ -309,6 +310,8 @@ pub struct MicBus {
     /// Other sounds (desktop audio, Discord…), each read into its own bus
     /// and mixed in at its own volume after the same voice delay.
     pub aux: Mutex<Vec<Arc<MicBus>>>,
+    /// Sound and video files playing.
+    pub files: OnceLock<Arc<Bank>>,
 }
 
 const RATE: usize = 48_000;
@@ -333,6 +336,7 @@ impl Default for MicBus {
             level: AtomicU32::new(0),
             warned_format: AtomicBool::new(false),
             aux: Mutex::new(Vec::new()),
+            files: OnceLock::new(),
         }
     }
 }
@@ -391,7 +395,7 @@ impl MicBus {
         // The scene's volume glides across the chunk, so it never clicks.
         let scene = self.scene_gain.now();
         let was = std::mem::replace(&mut *self.scene_was.lock().unwrap(), scene);
-        if !active && aux.is_empty() && (s.game_volume - 1.0).abs() < 0.001 && was == 1.0 && scene == 1.0 {
+        if !active && aux.is_empty() && (s.game_volume - 1.0).abs() < 0.001 && was == 1.0 && scene == 1.0 && self.files.get().is_none_or(|f| f.idle()) {
             return None;
         }
         let fits = fmt == (2, RATE as u32);
@@ -419,10 +423,11 @@ impl MicBus {
             && mic.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0) as f32 / 32768.0 * s.volume
                 > 0.06;
         let mut duck = self.duck_gain.lock().unwrap();
-        let target = if s.duck && talking { 0.45 } else { 1.0 };
+        let target = if talking { 0.45 } else { 1.0 };
         // Fast down (~30 ms), slow back up (~400 ms), per 10 ms chunk.
         *duck += (target - *duck) * if target < *duck { 0.35 } else { 0.03 };
-        let gg = s.game_volume * *duck;
+        let voice_duck = *duck;
+        let gg = s.game_volume * if s.duck { voice_duck } else { 1.0 };
         let mv = if muted { 0.0 } else { s.volume };
         drop(duck);
         let mut out: Vec<i16> = game
@@ -437,6 +442,11 @@ impl MicBus {
         if fits {
             for a in &aux {
                 a.add_into(&mut out, s.delay_ms);
+            }
+            if let Some(f) = self.files.get().and_then(|f| f.pull(n, voice_duck)) {
+                for (o, x) in out.iter_mut().zip(f) {
+                    *o = (*o as f32 + x).clamp(-32768.0, 32767.0) as i16;
+                }
             }
         }
         Some(out)

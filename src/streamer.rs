@@ -1690,12 +1690,28 @@ fn layer_thread(listener: TcpListener, cam: Layer, t0: Instant, stop: Arc<Atomic
     let _ = sock.set_nonblocking(false);
     let (w, h) = cam.size;
     let blank = Arc::new(vec![0u8; (w * h * 4) as usize]);
-    let step = Duration::from_secs_f64(1.0 / cam.fps.max(1) as f64);
-    let mut sent: u64 = 0;
-    let mut first = true;
+    let fps = cam.fps.max(1) as f64;
+    // Pictures are taken at their own time, here, and written by another
+    // thread: when ffmpeg stops reading for a moment, those that wait still
+    // land where they belong. With the queue full, a picture stands in for
+    // the slots missed before it.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Arc<Vec<u8>>, u32)>((fps / 2.0).ceil() as usize);
+    let halt = stop.clone();
+    let writer = std::thread::spawn(move || {
+        while let Ok((pic, slots)) = rx.recv() {
+            for _ in 0..slots {
+                if halt.load(Ordering::Relaxed) || sock.write_all(&pic).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let mut taken: u64 = 0;
+    let mut missed: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
-        let due = (t0.elapsed().as_secs_f64() * cam.fps.max(1) as f64) as u64 + 1;
-        while sent < due {
+        let due = (t0.elapsed().as_secs_f64() * fps) as u64 + 1;
+        if due > taken {
+            let first = taken == 0;
             let shown = cam.shown.as_ref().map_or(1.0, |g| g.now());
             let mut pic = if first || shown <= 0.0 {
                 blank.clone()
@@ -1709,18 +1725,19 @@ fn layer_thread(listener: TcpListener, cam: Layer, t0: Instant, stop: Arc<Atomic
                     *a = ((*a as u32 * k) >> 8) as u8;
                 }
             }
-            if sock.write_all(&pic).is_err() {
-                return;
+            let slots = missed + (due - taken) as u32;
+            taken = due;
+            match tx.try_send((pic, slots)) {
+                Ok(()) => missed = 0,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => missed = slots,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             }
-            sent += 1;
         }
-        first = false;
-        let next = t0 + step.mul_f64(sent as f64);
-        let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
-        }
+        let next = t0 + Duration::from_secs_f64(taken as f64 / fps);
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
+    drop(tx);
+    let _ = writer.join();
 }
 
 /// Feeds PCM to ffmpeg's audio input. ffmpeg times raw PCM by counting

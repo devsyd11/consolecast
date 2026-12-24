@@ -9,6 +9,7 @@ use crate::config::{Cover, OverlayItem, OverlayKind, Scene};
 use crate::browser::Frames;
 use crate::chat::{ChatEvent, EventKind, Feed};
 use crate::streamer::{Layer, Sprite, SpriteSlot};
+use crate::media::VideoFrames;
 use crate::transition::{Transition, TransitionKind, blend};
 use eframe::egui;
 use std::collections::{HashMap, VecDeque};
@@ -76,7 +77,7 @@ pub struct Overlays {
 }
 
 impl Overlays {
-    pub fn start(ctx: egui::Context, pages: Frames, chat: Arc<Feed>) -> Overlays {
+    pub fn start(ctx: egui::Context, pages: Frames, videos: VideoFrames, chat: Arc<Feed>) -> Overlays {
         let sprite: SpriteSlot = Arc::new(Mutex::new(Sprite::default()));
         let boxes: Boxes = Arc::new(Mutex::new(Vec::new()));
         let wanted = Arc::new(Mutex::new(Wanted { scene: 0, items: Vec::new(), hidden: false, back: Backdrop::None, ffmpeg: None, trans: Transition::default() }));
@@ -104,6 +105,9 @@ impl Overlays {
                     let clock = if items.iter().any(|i| i.visible && i.kind == OverlayKind::Clock) { clock_key() } else { String::new() };
                     let shows = |k: OverlayKind| !hidden && items.iter().any(|i| i.visible && i.kind == k);
                     let mut page_v = if shows(OverlayKind::Browser) { pages.version() } else { 0 };
+                    if shows(OverlayKind::Video) {
+                        page_v = page_v.wrapping_add(videos.version() << 12);
+                    }
                     if shows(OverlayKind::Alert) {
                         // New events, and smooth moves while one shows.
                         page_v = page_v.wrapping_add(chat.version() << 24);
@@ -124,8 +128,9 @@ impl Overlays {
                         drawn_gen = g;
                         drawn_clock = clock;
                         drawn_pages = page_v;
-                        let page = |id: u64| pages.get((scene, id));
-                        let (rgba, b) = render(&items, hidden, &back, ffmpeg.as_deref(), &mut cache, &page, &chat);
+                        let page = |id: u64| pages.get((scene, id)).or_else(|| videos.get((scene, id)));
+                        let shape = |id: u64| videos.shape((scene, id));
+                        let (rgba, b) = render(&items, hidden, &back, ffmpeg.as_deref(), &mut cache, &page, &shape, &chat);
                         *boxes.lock().unwrap() = b;
                         cur = Arc::new(rgba);
                         if scene != drawn_scene {
@@ -152,7 +157,9 @@ impl Overlays {
                         drop(s);
                         ctx.request_repaint();
                     }
-                    let pause = if change.is_some() { Duration::from_millis(33).saturating_sub(began.elapsed()) } else { Duration::from_millis(20) };
+                    let pause = if shows(OverlayKind::Video) {
+                        Duration::from_millis(4)
+                    } else if change.is_some() { Duration::from_millis(33).saturating_sub(began.elapsed()) } else { Duration::from_millis(20) };
                     std::thread::sleep(pause);
                 }
             })
@@ -260,6 +267,7 @@ fn render(
     ffmpeg: Option<&Path>,
     cache: &mut Cache,
     page: &dyn Fn(u64) -> Option<Arc<Img>>,
+    shape: &dyn Fn(u64) -> f32,
     chat: &Feed,
 ) -> (Vec<u8>, Vec<(u64, [f32; 4])>) {
     let (cw, ch) = CANVAS;
@@ -304,6 +312,22 @@ fn render(
             boxes.push((it.id, [x0 as f32, y0 as f32, ow as f32, oh as f32]));
             continue;
         }
+        if it.kind == OverlayKind::Video {
+            let bh = it.size.clamp(0.02, 1.0) * ch as f32;
+            let bw = bh * shape(it.id);
+            let (x0, y0) = ((it.x * cw as f32 - bw / 2.0).round(), (it.y * ch as f32 - bh / 2.0).round());
+            if let Some(img) = page(it.id) {
+                let (w, h) = (bw.round().max(1.0) as u32, bh.round().max(1.0) as u32);
+                // Decoded at another size while its size is being changed.
+                if img.h.abs_diff(h) > 2 {
+                    blit(&mut out, &resized(&img, w, h), x0 as i32, y0 as i32);
+                } else {
+                    blit(&mut out, &img, x0 as i32, y0 as i32);
+                }
+            }
+            boxes.push((it.id, [x0, y0, bw, bh]));
+            continue;
+        }
         if it.kind == OverlayKind::Chat {
             boxes.push((it.id, draw_chat(&mut out, it, chat, cache)));
             continue;
@@ -318,7 +342,7 @@ fn render(
                 let (Some(ff), false) = (ffmpeg, it.path.is_empty()) else { continue };
                 cache.images.entry((it.path.clone(), px)).or_insert_with(|| load_image(ff, &it.path, px).map(Arc::new)).clone()
             }
-            OverlayKind::Browser | OverlayKind::Chat | OverlayKind::Alert => continue,
+            OverlayKind::Browser | OverlayKind::Chat | OverlayKind::Alert | OverlayKind::Video => continue,
             OverlayKind::Text | OverlayKind::Clock => {
                 let text = if it.kind == OverlayKind::Clock { clock_text(it.clock_24h, it.clock_seconds) } else { it.text.trim().to_string() };
                 if text.is_empty() {
@@ -476,6 +500,19 @@ fn text_width(text: &str, px: u32) -> f32 {
     w
 }
 
+/// A quick `w`×`h` copy (nearest pixels).
+fn resized(src: &Img, w: u32, h: u32) -> Img {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let row = (y * src.h / h * src.w) as usize * 4;
+        for x in 0..w {
+            let i = row + (x * src.w / w) as usize * 4;
+            rgba.extend_from_slice(&src.rgba[i..i + 4]);
+        }
+    }
+    Img { w, h, rgba }
+}
+
 /// "Over" for straight alpha: `src` at (x, y) onto the canvas.
 fn blit(out: &mut [u8], src: &Img, x: i32, y: i32) {
     blit_a(out, src, x, y, 1.0)
@@ -500,6 +537,10 @@ fn blit_a(out: &mut [u8], src: &Img, x: i32, y: i32, a: f32) {
                 continue;
             }
             let d = ((dy * cw + dx) * 4) as usize;
+            if sa >= 1.0 {
+                out[d..d + 4].copy_from_slice(&src.rgba[s..s + 4]);
+                continue;
+            }
             put(out, d, [src.rgba[s], src.rgba[s + 1], src.rgba[s + 2]], sa);
         }
     }
@@ -724,7 +765,7 @@ mod tests {
     #[test]
     fn scene_changes_fade() {
         use crate::transition::{Transition, TransitionKind};
-        let mut o = Overlays::start(egui::Context::default(), crate::browser::Pool::default().frames(), Arc::new(Feed::default()));
+        let mut o = Overlays::start(egui::Context::default(), crate::browser::Pool::default().frames(), VideoFrames::default(), Arc::new(Feed::default()));
         let sc = |id, c| Scene { id, cover: Cover::Color, cover_color: c, ..Default::default() };
         let fade = Transition { kind: TransitionKind::Fade, ms: 500 };
         let red = |o: &Overlays| o.sprite.lock().unwrap().rgba.first().copied();
@@ -772,12 +813,12 @@ mod tests {
         // Drawn: a card mid-way through shows; the box is there either way.
         let it = OverlayItem { id: 1, kind: OverlayKind::Alert, x: 0.5, y: 0.2, size: 0.045, ..Default::default() };
         let mut cache = Cache::default();
-        let (rgba, boxes) = render(&[it.clone()], false, &Backdrop::None, None, &mut cache, &|_| None, &feed);
+        let (rgba, boxes) = render(&[it.clone()], false, &Backdrop::None, None, &mut cache, &|_| None, &|_| 16.0 / 9.0, &feed);
         assert!(rgba.chunks(4).all(|p| p[3] == 0) && boxes[0].1[2] > 100.0);
         feed.event(EventKind::Resub(3), "Ann", "hi");
-        render(&[it.clone()], false, &Backdrop::None, None, &mut cache, &|_| None, &feed);
+        render(&[it.clone()], false, &Backdrop::None, None, &mut cache, &|_| None, &|_| 16.0 / 9.0, &feed);
         cache.alert.now.as_mut().unwrap().1 -= Duration::from_secs(2);
-        let (rgba, boxes) = render(&[it], false, &Backdrop::None, None, &mut cache, &|_| None, &feed);
+        let (rgba, boxes) = render(&[it], false, &Backdrop::None, None, &mut cache, &|_| None, &|_| 16.0 / 9.0, &feed);
         let b = boxes[0].1;
         let at = |x: f32, y: f32| rgba[((y as usize) * CANVAS.0 as usize + x as usize) * 4 + 3];
         assert!(at(b[0] + b[2] / 2.0, b[1] + b[3] / 2.0) > 150, "the card is drawn, {b:?}");
@@ -795,7 +836,7 @@ mod tests {
         }
         let it = OverlayItem { id: 1, kind: OverlayKind::Chat, x: 0.2, y: 0.6, size: 0.03, chat_w: 0.3, chat_lines: 4, ..Default::default() };
         let mut cache = Cache::default();
-        let (rgba, boxes) = render(&[it.clone()], false, &Backdrop::None, None, &mut cache, &|_| None, &feed);
+        let (rgba, boxes) = render(&[it.clone()], false, &Backdrop::None, None, &mut cache, &|_| None, &|_| 16.0 / 9.0, &feed);
         let b = boxes[0].1;
         assert!((b[2] - 0.3 * CANVAS.0 as f32).abs() < 2.0, "{b:?}");
         // Something is drawn inside the box, nothing outside it.
@@ -831,7 +872,7 @@ mod tests {
             OverlayItem { id: 2, kind: OverlayKind::Clock, x: 0.9, y: 0.9, size: 0.04, plate: false, ..Default::default() },
             OverlayItem { id: 3, text: "hidden".into(), visible: false, ..Default::default() },
         ];
-        let (rgba, boxes) = render(&items, false, &Backdrop::None, None, &mut cache, &|_| None, &Feed::default());
+        let (rgba, boxes) = render(&items, false, &Backdrop::None, None, &mut cache, &|_| None, &|_| 16.0 / 9.0, &Feed::default());
         assert_eq!(rgba.len(), (CANVAS.0 * CANVAS.1 * 4) as usize);
         if font().is_none() {
             return; // no system font on this machine
@@ -846,10 +887,10 @@ mod tests {
         // Away from the overlays, the layer is see-through.
         assert_eq!(rgba[at(100.0, 540.0) + 3], 0);
         // Everything hidden: nothing drawn.
-        let (rgba, boxes) = render(&items, true, &Backdrop::None, None, &mut cache, &|_| None, &Feed::default());
+        let (rgba, boxes) = render(&items, true, &Backdrop::None, None, &mut cache, &|_| None, &|_| 16.0 / 9.0, &Feed::default());
         assert!(boxes.is_empty() && rgba.iter().all(|v| *v == 0));
         // A cover hides the whole game, under the overlays.
-        let (rgba, boxes) = render(&items, false, &Backdrop::Color([10, 20, 30]), None, &mut cache, &|_| None, &Feed::default());
+        let (rgba, boxes) = render(&items, false, &Backdrop::Color([10, 20, 30]), None, &mut cache, &|_| None, &|_| 16.0 / 9.0, &Feed::default());
         assert_eq!(boxes.len(), 2);
         assert_eq!(&rgba[at(100.0, 540.0)..at(100.0, 540.0) + 4], &[10, 20, 30, 255]);
     }

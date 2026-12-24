@@ -6,7 +6,7 @@
 //! ```text
 //! → {"op":"hello","password":"…"}       ← {"type":"status",…}
 //! → {"op":"scene","id":3}  {"op":"record"}  {"op":"replay"}  {"op":"save_replay"}
-//!   {"op":"mute"}  {"op":"camera"}  {"op":"overlays"}  {"op":"go_live"}  {"op":"stop_live"}
+//!   {"op":"mute"}  {"op":"camera"}  {"op":"overlays"}  {"op":"connect"}  {"op":"go_live"}  {"op":"stop_live"}
 //! ← {"type":"status",…} whenever it changes; {"type":"error","message":…}
 //! ```
 
@@ -29,6 +29,8 @@ pub enum Command {
     Do(HotkeyAction),
     GoLive,
     StopLive,
+    /// Connect the console (waking it), or start capturing.
+    Connect,
 }
 
 struct Shared {
@@ -183,6 +185,7 @@ fn socket(mut ws: tungstenite::WebSocket<TcpStream>, shared: &Shared) {
                         "mute" => Some(Command::Do(HotkeyAction::MuteMic)),
                         "camera" => Some(Command::Do(HotkeyAction::ToggleCamera)),
                         "overlays" => Some(Command::Do(HotkeyAction::ToggleOverlays)),
+                        "connect" => Some(Command::Connect),
                         "go_live" => Some(Command::GoLive),
                         "stop_live" => Some(Command::StopLive),
                         "status" => {

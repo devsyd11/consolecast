@@ -550,6 +550,9 @@ pub struct ConsoleCastApp {
     overlays: Overlays,
     /// Web pages of every scene, kept running.
     pages: crate::browser::Pool,
+    /// Video files in scenes, and every sound file playing.
+    videos: crate::media::Videos,
+    files: Arc<crate::media::Bank>,
     /// Chat messages and alerts, from `chat`.
     chat_feed: Arc<crate::chat::Feed>,
     chat: Option<crate::chat::TwitchChat>,
@@ -637,8 +640,11 @@ impl ConsoleCastApp {
         let hub = Arc::new(Hub::new(ctx.clone()));
         let studio = Studio::new(ctx.clone(), hub.mic.clone());
         let pages = crate::browser::Pool::default();
+        let videos = crate::media::Videos::default();
+        let files = crate::media::Bank::new();
+        let _ = hub.mic.files.set(files.clone());
         let chat_feed = Arc::new(crate::chat::Feed::default());
-        let overlays = Overlays::start(ctx.clone(), pages.frames(), chat_feed.clone());
+        let overlays = Overlays::start(ctx.clone(), pages.frames(), videos.frames(), chat_feed.clone());
         let hotkeys = Hotkeys::start(ctx.clone(), hub.mic.clone());
         let preview = hub.preview.clone();
         let ffmpeg = streamer::find_ffmpeg(&cfg.ffmpeg_path);
@@ -680,6 +686,8 @@ impl ConsoleCastApp {
             notice: None,
             overlays,
             pages,
+            videos,
+            files,
             chat_feed,
             chat: None,
             chat_typed: None,
@@ -894,7 +902,7 @@ impl ConsoleCastApp {
     /// there are no overlays, so they cost nothing).
     fn gfx_layer(&self) -> Option<streamer::Layer> {
         // As often as the liveliest thing in any scene needs.
-        let fps = if self.cfg.has_transition() {
+        let fps = if self.cfg.is_smooth() {
             crate::overlays::SMOOTH_FPS
         } else if self.cfg.scenes.iter().any(|s| s.has_page()) {
             crate::browser::PAGE_FPS
@@ -982,7 +990,7 @@ impl ConsoleCastApp {
         } else {
             opts.codec = self.cfg.encoding.rec_codec;
         }
-        self.smooth_out = self.cfg.has_transition();
+        self.smooth_out = self.cfg.is_smooth();
         let mode = Mode::Live { url, kbps, cam, gfx: self.gfx_layer(), container, opts };
         let pipe = Pipeline::start(&ffmpeg, &mode, self.cfg.quality, encoder, audio, self.preview.clone(), stats.clone(), log)
             .map_err(|e| format!("{e:#}"))?;
@@ -1109,6 +1117,13 @@ impl ConsoleCastApp {
                         self.error = Some("Connect your console (or start capture) before going live.".into());
                     }
                 }
+                Command::Connect if self.conn() == Conn::Idle && self.waking.is_none() => {
+                    if self.cfg.source.kind != config::SourceKind::Console {
+                        self.connect();
+                    } else if self.cfg.console().is_some() {
+                        self.connect_console(self.cfg.selected);
+                    }
+                }
                 Command::StopLive if self.live => self.stop_live(),
                 _ => {}
             }
@@ -1128,6 +1143,7 @@ impl ConsoleCastApp {
             "scene": self.cfg.scene,
             "scenes": self.cfg.scenes.iter().map(|s| serde_json::json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
             "source_ready": self.conn() == Conn::Connected,
+            "connecting": self.waking.is_some() || self.conn() == Conn::Connecting,
             "error": self.error.clone().unwrap_or_default(),
         });
         // Counting seconds isn't a change: phones count those themselves.
@@ -1609,11 +1625,12 @@ impl ConsoleCastApp {
                 self.chat = Some(crate::chat::TwitchChat::start(&ch, self.chat_feed.clone()));
             }
         }
+        let over = self.cfg.scene_transition().time();
         self.overlays.show(self.cfg.program(), self.cfg.overlays_hidden, self.ffmpeg.as_deref(), self.cfg.scene_transition());
         if self.editing_other() && self.screen == Screen::Overlays {
             let ei = self.edit_index();
-            let (frames, feed) = (self.pages.frames(), self.chat_feed.clone());
-            let ed = self.editor.get_or_insert_with(|| Overlays::start(ctx.clone(), frames, feed));
+            let (frames, videos, feed) = (self.pages.frames(), self.videos.frames(), self.chat_feed.clone());
+            let ed = self.editor.get_or_insert_with(|| Overlays::start(ctx.clone(), frames, videos, feed));
             ed.show(&self.cfg.scenes[ei], self.cfg.overlays_hidden, self.ffmpeg.as_deref(), &Transition::default());
             let sp = ed.sprite.lock().unwrap();
             if sp.seq != self.editor_seq && sp.w > 0 && sp.rgba.len() == (sp.w * sp.h * 4) as usize {
@@ -1629,6 +1646,24 @@ impl ConsoleCastApp {
             self.editor_texture = None;
             self.editor_seq = 0;
         }
+        // Videos: those on the stream play, and those of the scene being
+        // looked at (silently).
+        let looking = (self.screen == Screen::Overlays).then(|| self.cfg.scenes[self.edit_index()].id);
+        let hidden = self.cfg.overlays_hidden;
+        let videos: Vec<(crate::browser::Key, crate::media::Video)> = self
+            .cfg
+            .scenes
+            .iter()
+            .flat_map(|sc| {
+                let on_air = sc.id == self.cfg.scene && !hidden;
+                let shown = on_air || looking == Some(sc.id) && !hidden;
+                sc.overlays.iter().filter(|o| o.kind == OverlayKind::Video && o.visible && !o.path.is_empty()).map(move |o| {
+                    let h = (o.size.clamp(0.02, 1.0) * 1080.0).round() as u32;
+                    ((sc.id, o.id), crate::media::Video { path: o.path.clone(), h, end: o.at_end, restart: o.restart, volume: o.volume, on_air, shown })
+                })
+            })
+            .collect();
+        self.videos.sync(self.ffmpeg.as_deref(), &self.files, &videos, over);
         if matches!(self.screen, Screen::Main | Screen::Studio | Screen::Overlays) {
             let sp = self.overlays.sprite.lock().unwrap();
             if sp.seq != self.overlay_seq && sp.w > 0 && sp.rgba.len() == (sp.w * sp.h * 4) as usize {
@@ -5317,7 +5352,7 @@ impl ConsoleCastApp {
         if let Some(t) = &mut self.cfg.scenes[ei].transition {
             dirty |= transition_row(ui, t, w);
         }
-        if (self.live || self.recording.is_some() || self.replay.is_some()) && self.cfg.has_transition() != self.smooth_out {
+        if (self.live || self.recording.is_some() || self.replay.is_some()) && self.cfg.is_smooth() != self.smooth_out {
             ui.label(RichText::new("Fully smooth from the next stream or recording you start.").size(12.0).color(WARN));
         }
         ui.add_space(8.0);
@@ -5430,6 +5465,9 @@ impl ConsoleCastApp {
             if pill_button(ui, "Picture…").clicked() {
                 add = Some(OverlayKind::Image);
             }
+            if pill_button(ui, "Video…").clicked() {
+                add = Some(OverlayKind::Video);
+            }
             if pill_button(ui, "Web page").clicked() {
                 add = Some(OverlayKind::Browser);
             }
@@ -5448,6 +5486,11 @@ impl ConsoleCastApp {
                 OverlayKind::Chat => Some(OverlayItem { id, kind, x: 0.17, y: 0.62, size: 0.024, ..Default::default() }),
                 OverlayKind::Alert => Some(OverlayItem { id, kind, x: 0.5, y: 0.2, size: 0.045, ..Default::default() }),
                 OverlayKind::Browser => Some(OverlayItem { id, kind, x: 0.5, y: 0.3, size: 0.5, page_w: 800, page_h: 600, plate: false, ..Default::default() }),
+                OverlayKind::Video => rfd::FileDialog::new()
+                    .add_filter("Video", &crate::media::VIDEO_FILES)
+                    .set_title("Choose a video")
+                    .pick_file()
+                    .map(|p| OverlayItem { id, kind, path: p.to_string_lossy().into_owned(), x: 0.5, y: 0.5, size: 1.0, plate: false, ..Default::default() }),
                 OverlayKind::Image => rfd::FileDialog::new()
                     .add_filter("Picture", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
                     .set_title("Choose a picture")
@@ -5492,6 +5535,7 @@ impl ConsoleCastApp {
                             OverlayKind::Text => "TEXT",
                             OverlayKind::Clock => "CLOCK",
                             OverlayKind::Image => "PICTURE",
+                            OverlayKind::Video => "VIDEO",
                             OverlayKind::Browser => "PAGE",
                             OverlayKind::Chat => "CHAT",
                             OverlayKind::Alert => "ALERT",
@@ -5588,6 +5632,37 @@ impl ConsoleCastApp {
                     open_chat = true;
                 }
             }
+            if o.kind == OverlayKind::Video {
+                field_label(ui, "Video");
+                ui.horizontal(|ui| {
+                    path_chip(ui, &o.name());
+                    if link_button(ui, "Change…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Video", &crate::media::VIDEO_FILES).pick_file() {
+                            o.path = p.to_string_lossy().into_owned();
+                            dirty = true;
+                        }
+                    }
+                });
+                if let Some(e) = self.videos.error((scene_id, o.id)) {
+                    ui.label(RichText::new(e).size(12.0).color(RED_SOFT));
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Volume").size(12.0).color(LABEL));
+                    dirty |= ui.add(egui::Slider::new(&mut o.volume, 0.0..=1.5).show_value(false)).changed();
+                    ui.label(RichText::new(format!("{:.0}%", o.volume * 100.0)).size(12.0).color(MUTED));
+                });
+                field_label(ui, "At the end");
+                let cur = crate::media::VideoEnd::ALL.iter().position(|e| *e == o.at_end).unwrap_or(0);
+                ui.scope(|ui| {
+                    ui.set_width(w);
+                    if let Some(i) = segmented(ui, &crate::media::VideoEnd::ALL.map(|e| e.label()), cur, true) {
+                        o.at_end = crate::media::VideoEnd::ALL[i];
+                        dirty = true;
+                    }
+                });
+                dirty |= switch_row(ui, "Start over when its scene shows", &mut o.restart, true);
+                ui.label(RichText::new("See-through videos work: WebM (VP8, VP9) or MOV with transparency. You hear it only on the stream.").size(12.0).color(DIM));
+            }
             if o.kind == OverlayKind::Image {
                 field_label(ui, "Picture");
                 ui.horizontal(|ui| {
@@ -5611,9 +5686,9 @@ impl ConsoleCastApp {
                 });
             });
             ui.spacing_mut().slider_width = w;
-            let range = if matches!(o.kind, OverlayKind::Image | OverlayKind::Browser) { 0.04..=1.0 } else if o.kind == OverlayKind::Chat { 0.012..=0.06 } else if o.kind == OverlayKind::Alert { 0.02..=0.1 } else { 0.02..=0.2 };
+            let range = if matches!(o.kind, OverlayKind::Image | OverlayKind::Browser | OverlayKind::Video) { 0.04..=1.0 } else if o.kind == OverlayKind::Chat { 0.012..=0.06 } else if o.kind == OverlayKind::Alert { 0.02..=0.1 } else { 0.02..=0.2 };
             dirty |= ui.add(egui::Slider::new(&mut o.size, range).show_value(false)).changed();
-            if !matches!(o.kind, OverlayKind::Image | OverlayKind::Browser) {
+            if !matches!(o.kind, OverlayKind::Image | OverlayKind::Browser | OverlayKind::Video) {
                 field_label(ui, "Colour");
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;

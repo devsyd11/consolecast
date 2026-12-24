@@ -48,6 +48,9 @@
     <span class="pill" id="state"><span class="dot"></span><span id="statetext">Connecting…</span></span>
   </div>
   <p class="msg" id="msg"></p>
+  <section id="connectbox" class="hidden">
+    <button class="golive" id="connect">Connect</button>
+  </section>
   <section>
     <h2>Scene</h2>
     <div class="grid" id="scenes"></div>
@@ -117,6 +120,10 @@ function render() {
   if (s.live) { pill.className = "pill live"; $("statetext").textContent = "LIVE " + time(s.live_secs + ago); }
   else if (s.source_ready) { pill.className = "pill ok"; $("statetext").textContent = "Ready"; }
   else { pill.className = "pill"; $("statetext").textContent = "Not connected"; }
+  if (s.connecting) $("statetext").textContent = "Connecting…";
+  $("connectbox").classList.toggle("hidden", s.source_ready);
+  $("connect").textContent = s.connecting ? "Connecting…" : "Connect";
+  $("connect").disabled = s.connecting;
   $("msg").textContent = s.error || "";
 
   const box = $("scenes");
@@ -146,7 +153,7 @@ function render() {
   live.classList.toggle("stop", s.live);
 }
 
-for (const op of ["record", "mute", "replay", "save_replay", "camera", "overlays"]) $(op).onclick = () => send(op);
+for (const op of ["connect", "record", "mute", "replay", "save_replay", "camera", "overlays"]) $(op).onclick = () => send(op);
 $("live").onclick = () => {
   if (!state) return;
   if (state.live) { if (confirm("End the stream?")) send("stop_live"); }
