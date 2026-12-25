@@ -3,6 +3,10 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\build-deps.ps1
 
+# -OnlyVcpkg stops after the vcpkg libraries, the slow part.
+
+param([switch]$OnlyVcpkg)
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $tp = Join-Path $root 'third_party'
@@ -53,6 +57,7 @@ if (Test-Path $perl) {
 Write-Host '==> vcpkg: openssl json-c libevent miniupnpc opus pkgconf protobuf'
 & (Join-Path $vcpkg 'vcpkg.exe') install openssl json-c libevent miniupnpc opus pkgconf protobuf --triplet $triplet @overlayArgs --disable-metrics
 if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
+if ($OnlyVcpkg) { return }
 
 python -c "import google.protobuf" 2>$null
 if ($LASTEXITCODE -ne 0) { python -m pip install --user protobuf }
@@ -66,6 +71,8 @@ $pkgconf = Join-Path $installed 'tools\pkgconf\pkgconf.exe'
 Write-Host "==> configuring chiaki-ng ($gen)"
 # chiaki-ng uses C99 variable-length arrays, which MSVC's cl.exe rejects:
 # build with clang-cl (VS component "C++ Clang tools for Windows").
+# gf-complete calls __cpuidex without including intrin.h. Clang 16 and later
+# (Visual Studio 2022) refuse that, so include it for every C file (/FI).
 & $cmake -S (Join-Path $tp 'chiaki-ng') -B $build -G $gen -A x64 -T ClangCL `
     "-DCMAKE_TOOLCHAIN_FILE=$vcpkg\scripts\buildsystems\vcpkg.cmake" `
     "-DVCPKG_TARGET_TRIPLET=$triplet" `
@@ -74,6 +81,7 @@ Write-Host "==> configuring chiaki-ng ($gen)"
     "-DPROTOC=$(Join-Path $installed 'tools\protobuf\protoc.exe')" `
     '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL' `
     '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW' `
+    '-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /W3 /FIintrin.h' `
     '-DCHIAKI_ENABLE_TESTS=OFF' '-DCHIAKI_ENABLE_CLI=OFF' '-DCHIAKI_ENABLE_GUI=OFF' `
     '-DCHIAKI_ENABLE_SETSU=OFF' '-DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF' `
     '-DCHIAKI_ENABLE_SPEEX=OFF' '-DCHIAKI_ENABLE_FFMPEG_DECODER=OFF' `

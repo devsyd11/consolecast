@@ -28,28 +28,43 @@ jobs:
         if: github.ref_type == 'tag'
         shell: bash
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" <(tr -d '\r' < Cargo.toml)
-      - id: deps
-        uses: actions/cache@v6
+      - id: vcpkg
+        uses: actions/cache/restore@v6
         with:
-          path: third_party
-          key: windows-${{ env.CHIAKI }}-${{ env.VCPKG }}-${{ hashFiles('scripts/build-deps.ps1') }}
-      - name: Build chiaki-ng
-        if: steps.deps.outputs.cache-hit != 'true'
+          path: third_party/vcpkg
+          key: windows-vcpkg-${{ env.VCPKG }}
+      - name: Build the vcpkg libraries (about an hour, then kept)
+        if: steps.vcpkg.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           git config --global core.longpaths true
-          foreach ($r in @(@('chiaki-ng', 'https://github.com/streetpea/chiaki-ng.git', $env:CHIAKI), @('vcpkg', 'https://github.com/microsoft/vcpkg.git', $env:VCPKG))) {
-            git init -q "third_party/$($r[0])"
-            git -C "third_party/$($r[0])" remote add origin $r[1]
-            git -C "third_party/$($r[0])" fetch -q --depth 1 origin $r[2]
-            git -C "third_party/$($r[0])" checkout -q FETCH_HEAD
-          }
+          git init -q third_party/vcpkg
+          git -C third_party/vcpkg remote add origin https://github.com/microsoft/vcpkg.git
+          git -C third_party/vcpkg fetch -q --depth 1 origin $env:VCPKG
+          git -C third_party/vcpkg checkout -q FETCH_HEAD
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-deps.ps1 -OnlyVcpkg
+          Remove-Item -Recurse -Force third_party\vcpkg\buildtrees, third_party\vcpkg\downloads, third_party\vcpkg\packages -ErrorAction SilentlyContinue
+      # Saved right away, so a failure further on doesn't cost another hour.
+      - if: steps.vcpkg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: third_party/vcpkg
+          key: windows-vcpkg-${{ env.VCPKG }}
+      - name: Build chiaki-ng
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.longpaths true
+          git init -q third_party/chiaki-ng
+          git -C third_party/chiaki-ng remote add origin https://github.com/streetpea/chiaki-ng.git
+          git -C third_party/chiaki-ng fetch -q --depth 1 origin $env:CHIAKI
+          git -C third_party/chiaki-ng checkout -q FETCH_HEAD
           git -C third_party/chiaki-ng submodule update --init --recursive --depth 1
           python -m pip install protobuf setuptools
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-deps.ps1
-          Remove-Item -Recurse -Force third_party\vcpkg\buildtrees, third_party\vcpkg\downloads, third_party\vcpkg\packages -ErrorAction SilentlyContinue
       - name: Build ConsoleCast
         run: cargo build --release --locked
       - name: Get ffmpeg
