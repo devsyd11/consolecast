@@ -1,6 +1,6 @@
 # Builds the installers.
 #
-# Push a tag like v0.1.0 (the version in Cargo.toml) and the installers go into
+# Push a tag like v1.0.0 (the version in Cargo.toml) and the installers go into
 # a draft release, which only people with write access to the project see until
 # it's published by hand. "Run workflow" on the Actions page builds them without
 # a release: they're attached to the run.

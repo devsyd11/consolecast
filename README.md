@@ -483,7 +483,7 @@ Developer ID and notarize it, people have to allow it once in **System Settings
 | `scripts/build-deps.ps1` | Windows: builds libchiaki and its C dependencies |
 | `scripts/build-deps.sh` | macOS: installs the dependencies and builds libchiaki |
 | `scripts/bundle-macos.sh` | macOS: wraps the build in `ConsoleCast.app` |
-| `installer/`, `.github/workflows/release.yml` | The installers, built on GitHub when a version tag like `v0.1.0` is pushed |
+| `installer/`, `.github/workflows/release.yml` | The installers, built on GitHub when a version tag like `v1.0.0` is pushed |
 
 </details>
 
