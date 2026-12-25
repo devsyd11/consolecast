@@ -89,9 +89,10 @@ included, so there's nothing else to install.
 
 - **Windows 10 or 11:** run the file ending in `Setup.exe`. If you see "Windows
   protected your PC", click **More info**, then **Run anyway**.
-- **Mac, macOS 15 or later:** open the `.dmg` for your chip (Apple silicon or
-  Intel) and drag ConsoleCast to Applications. The first time, macOS blocks it:
-  go to **System Settings → Privacy & Security** and click **Open Anyway**.
+- **Mac with an M-series chip, macOS 15 or later:** open the `.dmg` and drag
+  ConsoleCast to Applications. The first time, macOS blocks it: go to **System
+  Settings → Privacy & Security** and click **Open Anyway**. There's no download
+  for Intel Macs yet.
 
 You see these warnings because the installers aren't signed with a paid
 certificate yet. You can also [build it from source](#building-from-source).

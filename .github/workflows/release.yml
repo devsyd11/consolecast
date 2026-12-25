@@ -84,11 +84,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: macos-15, name: mac-apple-silicon }
-          - { runner: macos-15-intel, name: mac-intel }
+        # Intel only while the project is public, where building is free:
+        # Homebrew compiles everything from source there, which takes over an
+        # hour and half of a private project's monthly allowance.
+        include: >-
+          ${{ fromJSON(github.event.repository.private
+          && '[{"runner":"macos-15","name":"mac-apple-silicon"}]'
+          || '[{"runner":"macos-15","name":"mac-apple-silicon"},{"runner":"macos-15-intel","name":"mac-intel"}]') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
