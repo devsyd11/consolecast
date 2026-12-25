@@ -15,14 +15,14 @@ work="$root/target/ffmpeg"
 static="$work/static"
 out="$work/ffmpeg"
 
-echo '==> Homebrew: x264 lame opus nasm pkgconf'
-brew install x264 lame opus nasm pkgconf
+echo '==> Homebrew: x264 lame mpg123 opus nasm pkgconf'
+brew install x264 lame mpg123 opus nasm pkgconf
 
 # Only the static archives: given a choice, the linker prefers the dylibs,
 # which other Macs don't have.
 rm -rf "$static"
 mkdir -p "$static/pkgconfig"
-for f in x264:libx264 lame:libmp3lame opus:libopus; do
+for f in x264:libx264 lame:libmp3lame mpg123:libmpg123 opus:libopus; do
 	cp "$(brew --prefix "${f%%:*}")/lib/${f##*:}.a" "$static/"
 done
 for f in x264 opus; do
@@ -43,6 +43,7 @@ PKG_CONFIG_LIBDIR="$static/pkgconfig" ./configure \
 	--enable-videotoolbox --enable-audiotoolbox --enable-avfoundation --enable-securetransport --enable-zlib \
 	--pkg-config-flags=--static \
 	--extra-cflags="-I$(brew --prefix lame)/include" --extra-ldflags="-L$static" \
+	--extra-libs=-lmpg123 `# LAME 4.1 uses it` \
 	|| { tail -40 ffbuild/config.log; exit 1; }
 echo '==> building ffmpeg'
 make -j"$(sysctl -n hw.ncpu)" ffmpeg >/dev/null

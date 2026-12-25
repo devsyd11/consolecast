@@ -20,7 +20,8 @@ FFmpeg comes with ConsoleCast as a separate program.
            (GPL-3.0). Source: https://github.com/FFmpeg/FFmpeg/releases/tag/n8.0.1
   macOS:   built from the unmodified source at https://ffmpeg.org/releases/ by
            scripts/build-ffmpeg-macos.sh, with x264 (https://code.videolan.org/videolan/x264),
-           LAME (https://lame.sourceforge.io) and Opus (GPL-2.0 or later).
+           LAME (https://lame.sourceforge.io), mpg123 (https://mpg123.de) and Opus
+           (together: GPL-2.0 or later).
 
 The Microsoft Visual C++ runtime files (Windows) are Microsoft's, included as
 their licence for redistributable files allows.
